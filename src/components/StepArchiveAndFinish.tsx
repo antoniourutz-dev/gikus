@@ -1,8 +1,6 @@
-import { useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
-  FlaskConical,
   FolderOpen,
   HardDrive,
   Loader2,
@@ -17,12 +15,13 @@ import type {
   DestinationKey,
 } from '../types/bihotz';
 import type { Translations } from '../i18n/translations';
-import { FileSystemService } from '../services/FileSystemService';
 
 interface StepArchiveAndFinishProps {
   dossier: ActiveDossier;
   config: AppConfiguration;
   isArchivingNow: boolean;
+  errorMessage: string | null;
+  onOpenSettings: () => void;
   onRunArchiving: () => void;
   onOpenDestinationFolder: (destKey: DestinationKey, result: ArchiveDestinationResult) => void;
   onStartNewProcedure: () => void;
@@ -33,18 +32,14 @@ interface StepArchiveAndFinishProps {
 export function StepArchiveAndFinish({
   dossier,
   isArchivingNow,
+  errorMessage,
+  onOpenSettings,
   onRunArchiving,
   onOpenDestinationFolder,
   onStartNewProcedure,
   onAbandonDossier,
   t,
 }: StepArchiveAndFinishProps) {
-  const [simDailyFail, setSimDailyFail] = useState(
-    FileSystemService.hasSimulatedFailure('daily_folder')
-  );
-  const [simGeneralFail, setSimGeneralFail] = useState(
-    FileSystemService.hasSimulatedFailure('general_archive')
-  );
 
   const isCompleted = dossier.state === 'COMPLETED';
   const destinations: Array<{ key: DestinationKey; title: string }> = [
@@ -62,12 +57,6 @@ export function StepArchiveAndFinish({
     (item) => item.result.status === 'failed' || item.result.status === 'already_exists'
   );
   const hasAnyStarted = resultsList.some((item) => item.result.status !== 'pending');
-
-  const toggleSimulatedFailure = (dest: 'daily_folder' | 'general_archive', next: boolean) => {
-    FileSystemService.setSimulatedFailure(dest, next);
-    if (dest === 'daily_folder') setSimDailyFail(next);
-    else setSimGeneralFail(next);
-  };
 
   const renderStatusLine = (res: ArchiveDestinationResult) => {
     if (res.status === 'verified') {
@@ -109,6 +98,7 @@ export function StepArchiveAndFinish({
 
   return (
     <div className="max-w-[1160px] mx-auto px-8 py-10 space-y-8">
+      {errorMessage && <div role="alert" className="p-4 rounded-lg bg-red-50 text-red-800">{errorMessage} <button type="button" onClick={onOpenSettings} className="underline font-semibold">Revisar configuración</button></div>}
       {/* Header: Completed Confirmation OR Archiving Action */}
       {isCompleted ? (
         <div className="bg-white border border-[#BBF7D0] rounded-xl p-10 text-center">
@@ -134,6 +124,7 @@ export function StepArchiveAndFinish({
               Expediente: <strong className="text-[#111D21]">{dossier.expedienteNumber}</strong>
             </span>
           </div>
+          <div className="mt-6"><button type="button" onClick={onStartNewProcedure} className="bg-[#0F5E63] text-white rounded-lg px-8 py-4 font-semibold text-lg">Tramitar otro volante</button></div>
         </div>
       ) : (
         <div className="bg-white border border-[#DCE4E7] rounded-xl p-8 flex flex-col lg:flex-row lg:items-center justify-between gap-6">
@@ -174,43 +165,6 @@ export function StepArchiveAndFinish({
             >
               Abandonar proceso
             </button>
-          </div>
-        </div>
-      )}
-
-      {/* Demo Mode Incident Injection Controls (only while not yet completed) */}
-      {dossier.isDemoMode && !isCompleted && (
-        <div className="p-4 rounded-xl bg-[#FFFBEB] border border-[#FCD34D] flex flex-col md:flex-row md:items-center justify-between gap-4">
-          <div className="flex items-start gap-2.5">
-            <FlaskConical className="w-5 h-5 text-[#B45309] shrink-0 mt-0.5" />
-            <div>
-              <p className="text-[14px] font-semibold text-[#78350F]">
-                Prueba de incidencias de archivado (modo demostración)
-              </p>
-              <p className="text-[13px] text-[#92400E]">
-                Activa un fallo simulado antes de archivar para comprobar cómo se conservan las copias exitosas y se reintentan solo las pendientes.
-              </p>
-            </div>
-          </div>
-          <div className="flex flex-wrap items-center gap-4 text-[13px] font-medium text-[#78350F] shrink-0">
-            <label className="inline-flex items-center gap-2 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={simDailyFail}
-                onChange={(e) => toggleSimulatedFailure('daily_folder', e.target.checked)}
-                className="w-4 h-4 accent-[#B45309]"
-              />
-              <span>Simular fallo en Carpeta del día</span>
-            </label>
-            <label className="inline-flex items-center gap-2 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={simGeneralFail}
-                onChange={(e) => toggleSimulatedFailure('general_archive', e.target.checked)}
-                className="w-4 h-4 accent-[#B45309]"
-              />
-              <span>Simular fallo en Archivo general</span>
-            </label>
           </div>
         </div>
       )}
@@ -277,9 +231,7 @@ export function StepArchiveAndFinish({
                 </div>
 
                 {result.sha256 && (
-                  <p className="text-[11px] font-mono text-[#647880] truncate" title={result.sha256}>
-                    Huella SHA-256: {result.sha256.slice(0, 18)}…
-                  </p>
+                  <details className="text-xs text-[#647880]"><summary>Detalles de comprobación</summary><p className="break-all">{result.sha256}</p></details>
                 )}
 
                 {result.errorMessage && (
@@ -323,33 +275,14 @@ export function StepArchiveAndFinish({
               El expediente no se dará por finalizado hasta verificar las tres copias.
             </p>
             <p className="text-[14px] text-[#7F1D1D]">
-              Las copias completadas se conservan intactas. Corrige el acceso al destino con incidencia (o desactiva el fallo simulado) y pulsa Reintentar.
+              Las copias completadas se conservan intactas. Comprueba el acceso al destino con incidencia en Configuración y pulsa Reintentar. No borres ni sustituyas archivos existentes sin comprobarlos.
             </p>
           </div>
-          <button
-            type="button"
-            onClick={onRunArchiving}
-            disabled={isArchivingNow}
-            className="h-11 px-5 rounded-lg bg-[#B91C1C] hover:bg-[#991B1B] text-white text-[14px] font-semibold inline-flex items-center gap-2 whitespace-nowrap shrink-0"
-          >
-            <RefreshCw className="w-4 h-4" />
-            <span>Reintentar pendientes</span>
-          </button>
+          <button type="button" onClick={onOpenSettings} disabled={isArchivingNow} className="underline font-semibold text-red-800">Revisar configuración</button>
         </div>
       )}
 
-      {/* Large Primary CTA on Completion */}
-      {isCompleted && (
-        <div className="flex justify-center pt-2">
-          <button
-            type="button"
-            onClick={onStartNewProcedure}
-            className="h-14 px-10 rounded-lg bg-[#0F5E63] hover:bg-[#0B4A4E] text-white text-[17px] font-semibold transition-colors whitespace-nowrap"
-          >
-            {t.archive.newProcedureButton}
-          </button>
-        </div>
-      )}
+
     </div>
   );
 }

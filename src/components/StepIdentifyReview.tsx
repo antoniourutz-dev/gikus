@@ -33,6 +33,7 @@ interface StepIdentifyReviewProps {
     nonBihotzOverrideConfirmed: boolean;
     confirmReuseExistingFolder?: boolean;
   }) => void;
+  onOpenSettings: () => void;
   onDismissConflict: () => void;
   onCancelDossier: () => void;
   t: Translations;
@@ -45,6 +46,7 @@ export function StepIdentifyReview({
   folderConflict,
   errorMessage,
   onConfirmAndPrepare,
+  onOpenSettings,
   onDismissConflict,
   onCancelDossier,
   t,
@@ -124,39 +126,26 @@ export function StepIdentifyReview({
     <div className="max-w-[1480px] mx-auto px-8 py-6">
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
         {/* Left Zone (~60% -> 7/12 columns): Functional PDF Viewer */}
-        <div className="lg:col-span-7">
+        <div className="lg:col-span-7 lg:sticky lg:top-20">
           {dossier.originalDocument && (
             <PdfViewer
               bytes={dossier.originalDocument.bytes}
               fileName={dossier.originalDocument.originalFileName}
               highlights={extraction?.highlights ?? []}
-              titleLabel="Documento original"
+              titleLabel="Cabecera del volante"
+              compact
             />
           )}
         </div>
 
         {/* Right Zone (~40% -> 5/12 columns): Identified Patient Data & Confirmation */}
-        <div className="lg:col-span-5 bg-white border border-[#DCE4E7] rounded-xl p-7 space-y-6">
+        <div className="lg:col-span-5 bg-white border border-[#DCE4E7] rounded-xl p-5 space-y-4">
           <div>
             <h1 className="text-[24px] font-bold tracking-tight text-[#111D21] mb-1.5">
               {t.identify.title}
             </h1>
             <p className="text-[14px] text-[#5B6E75]">{t.identify.subtitle}</p>
-            {extraction && (
-              <p className="text-[12px] text-[#647880] mt-2">
-                Método de lectura:{' '}
-                <span className="font-medium text-[#23373E]">
-                  {extraction.method === 'pdf_text'
-                    ? 'Extracción directa de texto (PDF.js)'
-                    : extraction.method === 'local_ocr'
-                    ? 'Reconocimiento óptico local (Tesseract.js)'
-                    : 'Introducción manual'}
-                </span>
-                {' · '}
-                {extraction.pageCount}{' '}
-                {extraction.pageCount === 1 ? 'página' : 'páginas'}
-              </p>
-            )}
+            {extraction && <p className="text-sm mt-2 text-[#4B5E65]">Compara los dos campos con la cabecera del PDF antes de continuar.</p>}
           </div>
 
           {/* General error message */}
@@ -166,10 +155,11 @@ export function StepIdentifyReview({
               className="p-4 rounded-lg bg-[#FEF2F2] border border-[#FECACA] text-[14px] text-[#991B1B] flex items-start gap-2.5"
             >
               <XCircle className="w-5 h-5 shrink-0 mt-0.5 text-[#DC2626]" />
-              <span>{errorMessage}</span>
+              <div><p>{errorMessage}</p><button type="button" onClick={onOpenSettings} className="underline mt-2 font-semibold">Revisar configuración</button></div>
             </div>
           )}
 
+          {extraction?.warnings.length ? <div role="status" className="p-3 rounded-lg bg-amber-50 text-amber-900 text-sm space-y-1">{extraction.warnings.map(w => <p key={w}>{w}</p>)}</div> : null}
           {/* Field 1: Nombre y apellidos */}
           <div className="space-y-2">
             <div className="flex items-center justify-between gap-2">
@@ -181,7 +171,7 @@ export function StepIdentifyReview({
               </label>
               {renderFieldStatus(
                 nombre.trim() !== (extraction?.nombreApellidos ?? '').trim() && nombre.trim()
-                  ? 'identified'
+                  ? 'review_needed'
                   : extraction?.nameStatus
               )}
             </div>
@@ -199,6 +189,7 @@ export function StepIdentifyReview({
                   ? 'border-[#DC2626] bg-[#FEF2F2]/40'
                   : 'border-[#C2D1D6] focus:border-[#0F5E63]'
               }`}
+              disabled={isPreparing}
               autoComplete="off"
             />
             {touched && validation.nameError && (
@@ -217,7 +208,7 @@ export function StepIdentifyReview({
               </label>
               {renderFieldStatus(
                 cic.trim() !== (extraction?.cic ?? '').trim() && cic.trim()
-                  ? 'identified'
+                  ? 'review_needed'
                   : extraction?.cicStatus
               )}
             </div>
@@ -238,6 +229,7 @@ export function StepIdentifyReview({
                   ? 'border-[#DC2626] bg-[#FEF2F2]/40'
                   : 'border-[#C2D1D6] focus:border-[#0F5E63]'
               }`}
+              disabled={isPreparing}
               autoComplete="off"
             />
             <p className="text-[12px] text-[#5B6E75]">{t.identify.cicHelper}</p>
@@ -280,6 +272,7 @@ export function StepIdentifyReview({
                     <label className="flex items-start gap-2.5 cursor-pointer text-[13px] font-medium text-[#78350F]">
                       <input
                         type="checkbox"
+                        disabled={isPreparing}
                         checked={nonBihotzOverride}
                         onChange={(e) => setNonBihotzOverride(e.target.checked)}
                         className="mt-0.5 w-4 h-4 accent-[#0F5E63]"
@@ -346,10 +339,8 @@ export function StepIdentifyReview({
           )}
 
           {/* Live Naming Preview */}
-          <div className="pt-4 border-t border-[#E6ECEE] space-y-3">
-            <p className="text-[13px] font-semibold text-[#4B5E65]">
-              {t.identify.previewTitle}
-            </p>
+          <details className="pt-3 border-t border-[#E6ECEE] space-y-3">
+            <summary className="text-sm cursor-pointer font-medium text-[#4B5E65]">Ver nombres de carpeta y archivo</summary>
             <div className="space-y-2.5 text-[13px]">
               <div className="flex items-start gap-2.5">
                 <FolderPlus className="w-4 h-4 text-[#0F5E63] shrink-0 mt-0.5" />
@@ -370,7 +361,7 @@ export function StepIdentifyReview({
                 </div>
               </div>
             </div>
-          </div>
+          </details>
 
           {/* Privacy confirmation reminder */}
           <div className="flex items-center gap-2 text-[12px] text-[#647880]">
@@ -385,7 +376,7 @@ export function StepIdentifyReview({
             <button
               type="button"
               onClick={() => handleSubmit(false)}
-              disabled={isPreparing || validation.entityBlocked}
+              disabled={isPreparing || validation.entityBlocked || Boolean(folderConflict)}
               className="w-full h-13 px-6 rounded-lg bg-[#0F5E63] hover:bg-[#0B4A4E] text-white text-[16px] font-semibold inline-flex items-center justify-center gap-2.5 transition-colors disabled:opacity-50"
             >
               {isPreparing ? (
@@ -394,7 +385,7 @@ export function StepIdentifyReview({
                   <span>Preparando carpeta y archivo…</span>
                 </>
               ) : (
-                <span>{t.identify.confirmButton}</span>
+                <span>Confirmar datos y preparar firma</span>
               )}
             </button>
 

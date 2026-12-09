@@ -1,4 +1,4 @@
-import { useRef, useState, type DragEvent } from 'react';
+import { useEffect, useRef, useState, type DragEvent } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -55,6 +55,8 @@ export function StepSignatureManagement({
   onAbandonDossier,
   t,
 }: StepSignatureManagementProps) {
+  const resultRef = useRef<HTMLDivElement>(null);
+  const [uploadError, setUploadError] = useState("");
   const signedInputRef = useRef<HTMLInputElement | null>(null);
   const [isDragging, setIsDragging] = useState(false);
   const [showCompare, setShowCompare] = useState(false);
@@ -68,10 +70,17 @@ export function StepSignatureManagement({
   const authState = FileSystemService.getAuthorizationState();
   const verification = dossier.signedVerification;
 
+  useEffect(() => {
+    if (verification && !isVerifyingSigned) resultRef.current?.scrollIntoView?.({ block: 'nearest' });
+  }, [verification, isVerifyingSigned]);
+
   const handleSignedFiles = (files: FileList | null) => {
-    if (!files || files.length === 0) return;
+    if (isVerifyingSigned || !files || files.length === 0) return;
+    setUploadError('');
+    if (files.length !== 1) { setUploadError('Selecciona un solo PDF firmado.'); return; }
     const file = files[0];
     if (!file.name.toLowerCase().endsWith('.pdf') && file.type !== 'application/pdf') {
+      setUploadError('Selecciona el archivo PDF descargado de la plataforma de firma.');
       return;
     }
     setConfirmedHash(null);
@@ -102,14 +111,6 @@ export function StepSignatureManagement({
     }
   };
 
-  const statusOptions: SignatureStatus[] = [
-    'prepared',
-    'sent',
-    'pending',
-    'received',
-    'issue',
-  ];
-
   const canArchive =
     Boolean(dossier.signedDocument) &&
     Boolean(verification?.received) &&
@@ -133,6 +134,7 @@ export function StepSignatureManagement({
           <div className="flex flex-wrap items-center gap-2.5 shrink-0 self-start">
             <button
               type="button"
+              disabled={isVerifyingSigned}
               onClick={onSaveAndPause}
               className="h-10 px-4 rounded-lg border border-[#CBD5DA] bg-white hover:bg-[#F3F7F8] text-[#23373E] text-[14px] font-medium inline-flex items-center gap-2 whitespace-nowrap shrink-0"
             >
@@ -141,6 +143,7 @@ export function StepSignatureManagement({
             </button>
             <button
               type="button"
+              disabled={isVerifyingSigned}
               onClick={onAbandonDossier}
               className="h-10 px-4 rounded-lg border border-[#FECACA] bg-white hover:bg-[#FEF2F2] text-[#B91C1C] text-[14px] font-medium whitespace-nowrap shrink-0"
             >
@@ -204,58 +207,15 @@ export function StepSignatureManagement({
           </div>
         </div>
 
-        {/* Primary Signature Platform Action + Status Selector */}
-        <div className="mt-6 pt-6 border-t border-[#E6ECEE] flex flex-col lg:flex-row lg:items-center justify-between gap-5">
-          <div className="space-y-1.5">
-            <div className="flex flex-wrap items-center gap-3">
-              <a
-                href={platformInfo.url}
-                target="_blank"
-                rel="noopener noreferrer"
-                onClick={() => {
-                  if (dossier.signatureStatus === 'prepared') {
-                    onUpdateSignatureStatus('sent');
-                  }
-                }}
-                className="h-13 px-7 rounded-lg bg-[#0F5E63] hover:bg-[#0B4A4E] text-white text-[16px] font-semibold inline-flex items-center justify-center gap-2.5 transition-colors whitespace-nowrap shrink-0"
-              >
-                <ExternalLink className="w-5 h-5" />
-                <span>{t.signature.openPlatform}</span>
-              </a>
-              <span className="text-[13px] text-[#5B6E75]">
-                Modalidad:{' '}
-                <strong className="font-medium text-[#23373E]">
-                  {platformInfo.modality === 'assisted'
-                    ? 'Firma asistida'
-                    : 'Automatizada (pendiente de API corporativa)'}
-                </strong>
-              </span>
-            </div>
-            <p className="text-[13px] text-[#5B6E75]">{platformInfo.guidanceText}</p>
+        {!dossier.isDemoMode && (
+          <div className="mt-5 pt-5 border-t border-[#E6ECEE] space-y-3">
+            <h2 className="text-lg font-semibold">1. Enviar el volante a firmar</h2>
+            <p className="text-sm text-[#4B5E65]">Abre la plataforma, selecciona el PDF preparado y realiza la firma habitual. Después descarga el documento firmado y vuelve aquí.</p>
+            {/^https:\/\//i.test(platformInfo.url) && !platformInfo.url.includes('ejemplo.local') ? (
+              <a href={platformInfo.url} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-2 bg-[#0F5E63] text-white rounded-lg px-5 py-3 font-semibold"><ExternalLink className="w-5 h-5" /> Abrir plataforma de firma</a>
+            ) : <p role="alert" className="text-sm text-amber-900 bg-amber-50 p-3 rounded-lg">La dirección de firma todavía no está configurada. Solicita a la persona responsable que la configure antes de enviar el volante.</p>}
           </div>
-
-          {/* Interactive Signature Status Control */}
-          <div className="space-y-1.5 shrink-0">
-            <label
-              htmlFor="signature-status-select"
-              className="block text-[12px] font-medium text-[#5B6E75]"
-            >
-              {t.signature.statusLabel}
-            </label>
-            <select
-              id="signature-status-select"
-              value={dossier.signatureStatus}
-              onChange={(e) => onUpdateSignatureStatus(e.target.value as SignatureStatus)}
-              className="h-10 px-3 rounded-lg border border-[#C2D1D6] bg-white text-[14px] font-medium text-[#111D21]"
-            >
-              {statusOptions.map((st) => (
-                <option key={st} value={st}>
-                  {t.signature.statuses[st]}
-                </option>
-              ))}
-            </select>
-          </div>
-        </div>
+        )}
       </div>
 
       {/* Section 2: Receive Signed PDF */}
@@ -263,7 +223,7 @@ export function StepSignatureManagement({
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <div>
             <h2 className="text-[20px] font-semibold text-[#111D21]">
-              {t.signature.receiveSignedTitle}
+              {dossier.isDemoMode ? "Recibir volante de prueba" : "2. Incorporar el PDF firmado"}
             </h2>
             <p className="text-[14px] text-[#5B6E75] mt-1">
               {t.signature.receiveSignedSubtitle}
@@ -300,7 +260,8 @@ export function StepSignatureManagement({
                   </span>
                   <button
                     type="button"
-                    onClick={() => onUploadSignedFile(item.file)}
+                    disabled={isVerifyingSigned}
+                    onClick={() => { setConfirmedHash(null); setUploadError(""); onUploadSignedFile(item.file); }}
                     className="h-8 px-3 rounded-md bg-[#0F5E63] text-white text-[12px] font-medium whitespace-nowrap"
                   >
                     Seleccionar
@@ -311,18 +272,18 @@ export function StepSignatureManagement({
           </div>
         )}
 
-        {errorMessage && (
+        {(errorMessage || uploadError) && (
           <div
             role="alert"
             className="p-4 rounded-lg bg-[#FEF2F2] border border-[#FECACA] text-[14px] text-[#991B1B] flex items-start gap-2.5"
           >
             <XCircle className="w-5 h-5 shrink-0 mt-0.5 text-[#DC2626]" />
-            <span>{errorMessage}</span>
+            <span>{errorMessage || uploadError}</span>
           </div>
         )}
 
         {/* Dropzone for Signed PDF */}
-        <div
+        {!dossier.isDemoMode && <div
           onDragOver={(e) => {
             e.preventDefault();
             setIsDragging(true);
@@ -381,7 +342,7 @@ export function StepSignatureManagement({
               </button>
             </div>
           )}
-        </div>
+        </div>}
 
         {/* Demo Mode Helpers for Testing Matching vs Wrong-Patient Signed PDF */}
         {dossier.isDemoMode && (
@@ -406,21 +367,21 @@ export function StepSignatureManagement({
               >
                 Cargar PDF firmado correcto (demo)
               </button>
-              <button
+              <details><summary className="cursor-pointer text-sm">Otras pruebas</summary><button
                 type="button"
                 onClick={() => onLoadDemoSignedPdf(false)}
                 disabled={isVerifyingSigned}
                 className="h-10 px-4 rounded-lg bg-white border border-[#DC2626] text-[#B91C1C] hover:bg-[#FEF2F2] text-[13px] font-medium whitespace-nowrap"
               >
                 Probar PDF de otro paciente
-              </button>
+              </button></details>
             </div>
           </div>
         )}
 
         {/* Verification Results Panel */}
         {dossier.signedDocument && verification && (
-          <div className="pt-4 border-t border-[#E6ECEE] space-y-5">
+          <div ref={resultRef} className="pt-4 border-t border-[#E6ECEE] space-y-5">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <h3 className="text-[16px] font-semibold text-[#111D21]">
                 {t.signature.verifyTitle}
@@ -490,7 +451,7 @@ export function StepSignatureManagement({
               <div className="p-4 rounded-lg border border-[#FCD34D] bg-[#FFFBEB]">
                 <div className="flex items-center gap-2 text-[#92400E] font-semibold text-[14px]">
                   <ShieldAlert className="w-4 h-4 shrink-0" />
-                  <span>{t.signature.checkElectronicSig}</span>
+                  <span>Comprobación de firma</span>
                 </div>
                 <p className="text-[13px] text-[#78350F] mt-1.5">
                   {verification.signatureValidationNote}
@@ -561,7 +522,7 @@ export function StepSignatureManagement({
                 disabled={!canArchive}
                 className="h-13 px-8 rounded-lg bg-[#0F5E63] hover:bg-[#0B4A4E] text-white text-[16px] font-semibold inline-flex items-center justify-center gap-2 transition-colors disabled:opacity-45 whitespace-nowrap shrink-0"
               >
-                <span>{t.signature.proceedToArchive}</span>
+                <span>Guardar en las tres carpetas</span>
               </button>
             </div>
           </div>

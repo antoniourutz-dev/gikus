@@ -1,250 +1,139 @@
-import type {
-  ExtractionMethod,
-  FieldRecognitionStatus,
-  NormalizedBox,
-  PatientExtractionResult,
-} from '../types/bihotz';
-import type {
-  ExtractedPageContent,
-  PdfTextExtractionPayload,
-  PositionedTextItem,
-} from './PdfViewerService';
+import type { ExtractionMethod, FieldRecognitionStatus, NormalizedBox, PatientExtractionResult } from '../types/bihotz';
+import type { PdfTextExtractionPayload, PositionedTextItem } from './PdfViewerService';
 
-/**
- * Strictly extracts ONLY:
- * 1. Nombre y apellidos del paciente
- * 2. Número CIC (as string, preserving leading zeros, never confusing with TIS)
- * 3. Entidad de derivación (verifying BIHOTZ)
- *
- * Intentionally ignores and never stores birth date, TIS, phone, N.A.S.S., or clinical notes.
- */
+type Field = 'name' | 'cic' | 'entity';
+interface Span { start: number; end: number; item: PositionedTextItem }
+interface Row { text: string; spans: Span[]; page: number; y: number; }
+interface Candidate { value: string; status: FieldRecognitionStatus; box?: NormalizedBox }
+const EMPTY: Candidate = { value: '', status: 'not_found' };
+const pattern = /(?<name>\bNombre[ \t]+y[ \t]+apellidos?\b|\bIzen[ \t-]+abizenak\b)|(?<cic>\bC\s*\.?\s*I\s*\.?\s*C\b\.?)|(?<entity>\bEntidad[ \t]+de[ \t]+derivaci[oó]n\b|\bDeribazio[ \t-]+erakundea\b)|(?<other>\bT\s*\.?\s*I\s*\.?\s*S\b\.?|\bN\s*\.?\s*A\s*\.?\s*S\s*\.?\s*S\b\.?|\bFecha(?: de nacimiento)?\b|\bTel[eé]fono\b|\bObservaciones\b|\bMotivo\b|\bData\b|\bJaioteguna\b|\bTelefonoa\b)/giu;
+// OCR often drops the narrow I in TIS or reads it as 1/l. These are only
+// boundaries, never alternative CIC labels or sources of identity.
+const ocrBoundary = /\b(?:TS|T[1l]S)\b/giu;
+const labels = (text: string, method: ExtractionMethod) => {
+  const matches = [...text.matchAll(pattern)];
+  if (method === 'local_ocr') matches.push(...text.matchAll(ocrBoundary));
+  return matches.sort((a,b)=>a.index!-b.index!);
+};
+const trimValue = (value: string) => value.replace(/^[\s:–—-]+|\s+$/gu, '');
+const normalize = (value: string) => value.normalize('NFC').replace(/\s+/gu, ' ').trim();
+
+function positionedRows(payload: PdfTextExtractionPayload): Row[] {
+  return payload.pages.flatMap(page => {
+    if (!page.items.length) return page.fullText.split(/\r?\n/).map((text, i) => ({text, spans: [], page: page.page, y:i}));
+    // Group by vertical overlap/centre, not a fixed percentage of page height.
+    const groups: PositionedTextItem[][] = [];
+    for (const item of [...page.items].sort((a,b) => a.y+a.height/2-b.y-b.height/2 || a.x-b.x)) {
+      const row = groups.find(g => {
+        const a=g[0];
+        return Math.abs(a.y+a.height/2-item.y-item.height/2) <= Math.min(a.height,item.height)*0.55;
+      });
+      if (row) row.push(item); else groups.push([item]);
+    }
+    return groups.map(group => {
+      let text = '';
+      const spans: Span[] = [];
+      for (const item of group.sort((a,b)=>a.x-b.x)) {
+        const value = item.text.normalize('NFC').trim();
+        if (!value) continue;
+        if (text) text += ' ';
+        const start = text.length; text += value;
+        spans.push({start,end:text.length,item});
+      }
+      return {text,spans,page:page.page,y:group[0].y};
+    }).sort((a,b)=>a.y-b.y);
+  });
+}
+
+function valueBox(row: Row, start: number, end: number, field: Field): NormalizedBox | undefined {
+  const relevant = row.spans.filter(s => s.start < end && s.end > start);
+  if (!relevant.length) return undefined;
+  // Do not paint unrelated text when PDF.js supplied an entire line as a single text item.
+  if (relevant.some(s => s.start < start || s.end > end)) return undefined;
+  const items = relevant.map(s=>s.item);
+  const x = Math.min(...items.map(i=>i.x)), y = Math.min(...items.map(i=>i.y));
+  const right=Math.max(...items.map(i=>i.x+i.width)), bottom=Math.max(...items.map(i=>i.y+i.height));
+  return {page:row.page,label:field,x,y,width:Math.min(1-x,right-x),height:Math.min(1-y,bottom-y)};
+}
+
+function nearLabel(row: Row, labelEnd: number, valueStart: number, field: Field): boolean {
+  const anchor = row.spans.find(s=>s.start < labelEnd && s.end >= labelEnd);
+  const value = row.spans.find(s=>s.end > valueStart);
+  if (!anchor || !value || anchor === value) return true;
+  // Large unexplained blank space is not evidence that a distant identifier is the CIC.
+  return value.item.x-(anchor.item.x+anchor.item.width) <= (field === 'cic' ? .075 : .12);
+}
+
+function confidentlyRead(row: Row, from: number, to: number, method: ExtractionMethod): boolean {
+  if (method !== 'local_ocr') return true;
+  const words = row.spans.filter(s=>s.start<to && s.end>from);
+  return words.length > 0 && words.every(s=>typeof s.item.confidence === 'number' && s.item.confidence >= 75);
+}
+
+function resolve(candidates: Candidate[]): Candidate {
+  const values = new Set(candidates.map(c=>c.value));
+  if (values.size !== 1) return values.size ? {value:'',status:'review_needed'} : EMPTY;
+  return {...candidates[0],status:candidates.some(c=>c.status!=='identified')?'review_needed':'identified'};
+}
+
 export class PatientExtractionService {
-  static extract(
-    payload: PdfTextExtractionPayload,
-    method: ExtractionMethod
-  ): PatientExtractionResult {
-    const normalizedFullText = this.normalizeWhitespaceKeepLines(payload.combinedText);
-
-    const nameCandidate = this.extractPatientName(normalizedFullText, payload.pages);
-    const cicCandidate = this.extractCic(normalizedFullText, payload.pages);
-    const entityCandidate = this.extractDerivationEntity(normalizedFullText, payload.pages);
-
-    const highlights: NormalizedBox[] = [];
-    if (nameCandidate.box) highlights.push(nameCandidate.box);
-    if (cicCandidate.box) highlights.push(cicCandidate.box);
-    if (entityCandidate.box) highlights.push(entityCandidate.box);
-
-    const warnings: string[] = [];
-    if (nameCandidate.status === 'not_found') {
-      warnings.push('No hemos podido identificar el nombre y apellidos. Escríbelos manualmente.');
-    } else if (nameCandidate.status === 'review_needed') {
-      warnings.push('Comprueba el nombre y apellidos detectados en el documento.');
-    }
-
-    if (cicCandidate.status === 'not_found') {
-      warnings.push('No hemos podido identificar el CIC. Escríbelo manualmente.');
-    } else if (cicCandidate.status === 'review_needed') {
-      warnings.push('Revisa el número CIC detectado y comprueba que conserva los ceros iniciales.');
-    }
-
-    if (!entityCandidate.isBihotz) {
-      warnings.push(
-        'No se ha identificado BIHOTZ como entidad de derivación. Se requiere revisión expresa.'
-      );
-    }
-
-    return {
-      nombreApellidos: nameCandidate.value,
-      cic: cicCandidate.value,
-      entidadDerivacion: entityCandidate.value,
-      isBihotzEntity: entityCandidate.isBihotz,
-      nameStatus: nameCandidate.status,
-      cicStatus: cicCandidate.status,
-      entityStatus: entityCandidate.status,
-      method,
-      pageCount: payload.pageCount,
-      highlights,
-      warnings,
-    };
-  }
-
-  private static normalizeWhitespaceKeepLines(raw: string): string {
-    return raw
-      .replace(/\r\n/g, '\n')
-      .replace(/[ \t]+/g, ' ')
-      .replace(/\n{3,}/g, '\n\n')
-      .trim();
-  }
-
-  private static extractPatientName(
-    text: string,
-    pages: ExtractedPageContent[]
-  ): { value: string; status: FieldRecognitionStatus; box?: NormalizedBox } {
-    const candidates = new Set<string>();
-    for (const m of text.matchAll(/(?:Nombre[ \t]+y[ \t]+apellidos?|Izen[ \t-]+abizenak)[ \t]*:?[ \t]*([^\n]*)/gi)) {
-      const raw = m[1].split(/\b(?:CIC|C\.I\.C\.?|TIS|Fecha|N\.?A\.?S\.?S\.?|Tel[eé]fono)\b/i)[0].trim();
-      if (!raw || /[0-9?]/.test(raw)) continue;
-      const value = this.cleanPatientName(raw);
-      if (value) candidates.add(value);
-    }
-    if (candidates.size !== 1) return { value: '', status: candidates.size ? 'review_needed' : 'not_found' };
-    const value = [...candidates][0];
-    return { value, status: value.split(/\s+/).length < 2 ? 'review_needed' : 'identified',
-      box: this.findHighlightBox(pages, value, 'name') };
-  }
-
-  private static cleanPatientName(raw: string): string {
-    const singleLine = raw
-      .replace(/\n+/g, ' ')
-      .replace(/^[:\-–.\s]+/, '')
-      .replace(/[:\-–.\s]+$/, '')
-      .replace(/\s+/g, ' ')
-      .trim();
-
-    // Reject obvious unreadable placeholders or labels
-    if (
-      !singleLine ||
-      /^(?:ilegible|sin\s*datos|n\/a|---+|___+|\*+)$/i.test(singleLine) ||
-      /^(?:CIC|TIS|N\.?A\.?S\.?S\.?)$/i.test(singleLine)
-    ) {
-      return '';
-    }
-
-    // Keep Spanish/Basque letters, accents, Ñ, spaces, hyphens, apostrophes
-    const sanitized = singleLine.replace(/[^A-Za-zÁÉÍÓÚÜÑáéíóúüñÇç'\-\s]/g, '').replace(/\s+/g, ' ').trim();
-    if (sanitized.length < 3) return '';
-
-    return sanitized;
-  }
-
-  private static extractCic(
-    text: string,
-    pages: ExtractedPageContent[]
-  ): { value: string; status: FieldRecognitionStatus; box?: NormalizedBox } {
-    // A CIC candidate must be bounded by its own label and the next field/end of line.
-    // Never skip arbitrary words (in particular TIS) to reach a number.
-    const labels = /\bC\.?[ \t]*I\.?[ \t]*C\b\.?[ \t]*[:\-–]?[ \t]*/gi;
-    const candidates = new Map<string, { raw: string; ambiguous: boolean }>();
-    for (const match of text.matchAll(labels)) {
-      const after = text.slice(match.index! + match[0].length);
-      // Permit a value on the immediately following line, but not another field.
-      const line = after.replace(/^\n[ \t]*/, '').split('\n')[0];
-      const field = line.split(/\b(?:T\.?[ \t]*I\.?[ \t]*S\.?|Fecha|N\.?A\.?S\.?S\.?|Tel[eé]fono|CIC)\b/i)[0].trim();
-      if (!/^[0-9OoIl][0-9OoIl \t-]{2,21}[0-9OoIl]$/.test(field)) continue;
-      const digits = field.replace(/[Oo]/g, '0').replace(/[Il]/g, '1').replace(/[^0-9]/g, '');
-      if (digits.length < 4 || digits.length > 15) continue;
-      const ambiguous = /[OoIl]/.test(field) || digits.length < 6 || digits.length > 12;
-      candidates.set(digits, { raw: field, ambiguous: ambiguous || Boolean(candidates.get(digits)?.ambiguous) });
-    }
-    if (candidates.size !== 1) return { value: '', status: candidates.size > 1 ? 'review_needed' : 'not_found' };
-    const [value, candidate] = [...candidates.entries()][0];
-    return { value, status: candidate.ambiguous ? 'review_needed' : 'identified',
-      box: this.findHighlightBox(pages, candidate.raw, 'cic', value) };
-  }
-
-  private static extractDerivationEntity(
-    text: string,
-    pages: ExtractedPageContent[]
-  ): { value: string; isBihotz: boolean; status: FieldRecognitionStatus; box?: NormalizedBox } {
-    // Only the explicit referral field is authoritative, never notes or the footer.
-    const matches = [...text.matchAll(/(?:Entidad[ \t]+de[ \t]+derivaci[oó]n|Deribazio[\s-]+erakundea)[ \t]*:?[ \t]*(?:\n[ \t]*)?([^\n]{1,160})/gi)];
-    const values = [...new Set(matches.map(m => m[1].trim().replace(/^[-–•]\s*/, '')))];
-    if (values.length !== 1) return { value: '', isBihotz: false, status: values.length ? 'review_needed' : 'not_found' };
-    const value = values[0];
-    const isBihotz = /^Bihotz(?:[\s.,–-]|$)/i.test(value) && !/\b(?:no|excepto|distint[oa])\b/i.test(value);
-    return { value, isBihotz, status: isBihotz ? 'identified' : 'review_needed',
-      box: this.findHighlightBox(pages, value, 'entity') };
-  }
-
-  /**
-   * Locates a merged normalized bounding box (0..1) on the PDF page corresponding to the extracted text
-   * so the PDF viewer can display a non-destructive highlight overlay.
-   */
-  private static findHighlightBox(
-    pages: ExtractedPageContent[],
-    targetText: string,
-    label: NormalizedBox['label'],
-    fallbackDigits?: string
-  ): NormalizedBox | undefined {
-    const tokens = targetText
-      .toLowerCase()
-      .normalize('NFD')
-      .replace(/[\u0300-\u036f]/g, '')
-      .split(/\s+/)
-      .filter((t) => t.length >= 2);
-
-    if (tokens.length === 0 && !fallbackDigits) return undefined;
-
-    for (const page of pages) {
-      // Search line by line first for tight horizontal bounding box
-      for (const line of page.lines) {
-        const lineNorm = line.text
-          .toLowerCase()
-          .normalize('NFD')
-          .replace(/[\u0300-\u036f]/g, '');
-
-        const matchedItems: PositionedTextItem[] = [];
-
-        if (label === 'cic' && fallbackDigits) {
-          // Avoid highlighting a TIS number on the same line
-          const cicLabelIdx = line.items.findIndex((it) => /c\.?i\.?c\.?/i.test(it.text));
-          const tisLabelIdx = line.items.findIndex((it) => /t\.?i\.?s\.?/i.test(it.text));
-
-          for (let i = 0; i < line.items.length; i++) {
-            if (cicLabelIdx >= 0 && i <= cicLabelIdx) continue;
-            if (tisLabelIdx >= 0 && i >= tisLabelIdx) break;
-            const digits = line.items[i].text.replace(/[^0-9OoIl]/g, '');
-            if (digits && fallbackDigits.includes(digits.replace(/[Oo]/g, '0').replace(/[Il]/g, '1'))) {
-              matchedItems.push(line.items[i]);
-            }
+  static extract(payload: PdfTextExtractionPayload, method: ExtractionMethod): PatientExtractionResult {
+    const rows = payload.pages.length ? positionedRows(payload) :
+      payload.combinedText.split(/\r?\n/).map((text,i)=>({text,spans:[],page:1,y:i}));
+    const found: Record<Field,Candidate[]> = {name:[],cic:[],entity:[]};
+    for (let i=0;i<rows.length;i++) {
+      const row=rows[i];
+      const matches=labels(row.text,method);
+      for (let j=0;j<matches.length;j++) {
+        const m=matches[j];
+        const field=(['name','cic','entity'] as const).find(k=>m.groups?.[k]);
+        if (!field) continue;
+        const start=m.index!+m[0].length, end=matches[j+1]?.index ?? row.text.length;
+        let valueRow=row;
+        let raw=trimValue(row.text.slice(start,end));
+        let from=start+row.text.slice(start,end).indexOf(raw);
+        if (!raw && j===matches.length-1) {
+          const next=rows[i+1];
+          // Entity normally lives on the next line. CIC/name only support an isolated
+          // below-label value in unpositioned legacy input; on PDFs never borrow next row IDs.
+          if (next && next.page===row.page && !labels(next.text,method).length &&
+            (field==='entity' || !row.spans.length) &&
+            (!row.spans.length || next.y-row.y <= .10)) {
+            valueRow=next; raw=trimValue(next.text); from=next.text.indexOf(raw);
           }
+        }
+        if (!raw || (valueRow===row && !nearLabel(row,start,from,field))) continue;
+        if (field==='cic') {
+          const digitsSpans=valueRow.spans.filter(s=>s.start<from+raw.length && s.end>from);
+          if (digitsSpans.some((s,k)=>k>0 && s.item.x-(digitsSpans[k-1].item.x+digitsSpans[k-1].item.width)>.025)) continue;
+        }
+        let value=normalize(raw);
+        let status: FieldRecognitionStatus=confidentlyRead(valueRow,from,from+raw.length,method) &&
+          confidentlyRead(row,m.index!,start,method) ? 'identified':'review_needed';
+        if (field==='name') {
+          if (!/^[\p{L}\p{M}]+(?:[ '\u2019-][\p{L}\p{M}]+)*$/u.test(value) ||
+            /^(?:ilegible|sin datos|n\/a)$/i.test(value)) continue;
+          if (value.split(/\s+/).length<2) status='review_needed';
+        } else if (field==='cic') {
+          if (!/^[0-9OoIl][0-9OoIl \t-]{2,21}[0-9OoIl]$/.test(value)) continue;
+          const digits=value.replace(/[Oo]/g,'0').replace(/[Il]/g,'1').replace(/[^0-9]/g,'');
+          if (digits.length<4 || digits.length>15) continue;
+          if (/[OoIl]/.test(value)||digits.length<6||digits.length>12) status='review_needed';
+          value=digits;
         } else {
-          const allTokensPresent =
-            tokens.length > 0 &&
-            tokens.filter((tk) => lineNorm.includes(tk)).length >= Math.min(tokens.length, 2);
-
-          if (allTokensPresent) {
-            for (const item of line.items) {
-              const itemNorm = item.text
-                .toLowerCase()
-                .normalize('NFD')
-                .replace(/[\u0300-\u036f]/g, '');
-              if (tokens.some((tk) => itemNorm.includes(tk) || tk.includes(itemNorm) && itemNorm.length >= 2)) {
-                matchedItems.push(item);
-              }
-            }
-          }
+          if (value.length>160) continue;
+          if (!/^Bihotz(?:[\s.,–-]|$)/i.test(value) || /\b(?:no|excepto|distint[oa])\b/i.test(value)) status='review_needed';
         }
-
-        if (matchedItems.length > 0) {
-          return this.mergeBoxes(page.page, matchedItems, label);
-        }
+        found[field].push({value,status,box:valueBox(valueRow,from,from+raw.length,field)});
       }
     }
-
-    return undefined;
-  }
-
-  private static mergeBoxes(
-    page: number,
-    items: PositionedTextItem[],
-    label: NormalizedBox['label']
-  ): NormalizedBox {
-    const minX = Math.min(...items.map((i) => i.x));
-    const minY = Math.min(...items.map((i) => i.y));
-    const maxX = Math.max(...items.map((i) => i.x + i.width));
-    const maxY = Math.max(...items.map((i) => i.y + i.height));
-
-    const padX = 0.008;
-    const padY = 0.004;
-
-    return {
-      page,
-      x: Math.max(0, minX - padX),
-      y: Math.max(0, minY - padY),
-      width: Math.min(1 - Math.max(0, minX - padX), maxX - minX + padX * 2),
-      height: Math.min(1 - Math.max(0, minY - padY), maxY - minY + padY * 2),
-      label,
-    };
+    const name=resolve(found.name), cic=resolve(found.cic), entity=resolve(found.entity);
+    const isBihotzEntity=entity.status==='identified' && /^Bihotz(?:[\s.,–-]|$)/i.test(entity.value);
+    const warnings:string[]=[];
+    if(name.status!=='identified') warnings.push(name.value?'Comprueba el nombre detectado con la cabecera.':'No se ha podido identificar un nombre único. Escríbelo consultando la cabecera.');
+    if(cic.status!=='identified') warnings.push(cic.value?'Comprueba el CIC dígito a dígito, incluidos los ceros iniciales.':'No se ha podido identificar un CIC único. Escríbelo consultando la cabecera, no el TIS ni el N.A.S.S.');
+    if(!isBihotzEntity) warnings.push('No se ha comprobado BIHOTZ como entidad de derivación. Revisa el volante.');
+    if(method==='local_ocr' && [name,cic,entity].some(x=>x.status!=='identified')) warnings.push('La lectura de la imagen es incompleta o de confianza insuficiente. Si no se distingue el dato, solicita una copia más legible.');
+    return {nombreApellidos:name.value,cic:cic.value,entidadDerivacion:entity.value,isBihotzEntity,nameStatus:name.status,cicStatus:cic.status,entityStatus:entity.status,method,pageCount:payload.pageCount,highlights:[name.box,cic.box,entity.box].filter((b):b is NormalizedBox=>Boolean(b)),warnings};
   }
 }

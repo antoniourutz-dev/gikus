@@ -1,0 +1,6 @@
+{
+  "name": "BIHOTZ",
+  "description": "Asistente de tramitación documental para informes de derivación a BIHOTZ con procesamiento local, OCR integrado y archivado verificado.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}

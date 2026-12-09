@@ -1,0 +1,25 @@
+name: GIKUS Portable Windows
+on:
+  workflow_dispatch:
+  push:
+    branches: [gikus-portable-01]
+permissions:
+  contents: read
+jobs:
+  portable:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+      - run: npm ci --legacy-peer-deps
+      - run: npm run lint
+      - run: npm test
+      - run: npm run portable:win
+      - uses: actions/upload-artifact@v4
+        with:
+          name: GIKUS-Portable-Windows-x64
+          path: release/GIKUS-Portable.exe
+          if-no-files-found: error

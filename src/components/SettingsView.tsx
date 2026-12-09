@@ -76,7 +76,8 @@ export function SettingsView({
     const res = await FileSystemService.authorizeDirectory(key);
     setAuthorizations(FileSystemService.getAuthorizationState());
     if (res.ok && res.folderName) {
-      setAuthFeedback(`Carpeta "${res.folderName}" autorizada correctamente en este navegador.`);
+      if ('gikusDesktop' in window) updateSection('folders', { [key]: res.folderName });
+      setAuthFeedback(`Carpeta "${res.folderName}" autorizada correctamente en esta sesión.`);
     } else if (res.error) {
       setAuthFeedback(res.error);
     }

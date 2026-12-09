@@ -10,6 +10,7 @@ export interface PositionedTextItem {
   y: number; // normalized 0..1 top
   width: number; // normalized 0..1
   height: number; // normalized 0..1
+  confidence?: number; // OCR word confidence (0–100), not a probability
 }
 
 export interface ExtractedPageContent {
@@ -52,6 +53,12 @@ export class PdfViewerService {
     const loadingTask = pdfjsLib.getDocument({
       data: safeCopy,
       useSystemFonts: true,
+      // Explicit same-origin resources; no CDN lookup.
+      cMapUrl: new URL(`${import.meta.env.BASE_URL}local-assets/cmaps/`, window.location.href).href,
+      cMapPacked: true,
+      standardFontDataUrl: new URL(`${import.meta.env.BASE_URL}local-assets/standard_fonts/`, window.location.href).href,
+      wasmUrl: new URL(`${import.meta.env.BASE_URL}local-assets/wasm/`, window.location.href).href,
+      iccUrl: new URL(`${import.meta.env.BASE_URL}local-assets/iccs/`, window.location.href).href,
     });
     return loadingTask.promise;
   }
@@ -59,7 +66,7 @@ export class PdfViewerService {
   static async releaseDocument(pdfDoc: pdfjsLib.PDFDocumentProxy | null): Promise<void> {
     if (!pdfDoc) return;
     try {
-      await pdfDoc.cleanup();
+      await pdfDoc.loadingTask.destroy();
     } catch {
       // Ignore cleanup errors on already-released docs
     }
@@ -228,7 +235,9 @@ export class PdfViewerService {
     const pdfDoc = await this.loadDocument(bytes);
     try {
       const page = await pdfDoc.getPage(pageNumber);
-      const viewport = page.getViewport({ scale });
+      const base = page.getViewport({ scale: 1 });
+      const safeScale = Math.min(scale, Math.sqrt(12_000_000 / (base.width * base.height)));
+      const viewport = page.getViewport({ scale: safeScale });
 
       const canvas = document.createElement('canvas');
       canvas.width = Math.max(1, Math.floor(viewport.width));

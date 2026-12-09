@@ -9,6 +9,7 @@ import { getTranslations } from '../i18n/translations';
 import { LocalOcrService } from './LocalOcrService';
 import { PatientExtractionService } from './PatientExtractionService';
 import { PdfViewerService } from './PdfViewerService';
+import { needsOcr, reconcileExtractions } from './ExtractionReconciliation';
 
 export class DocumentService {
   /**
@@ -101,11 +102,7 @@ export class DocumentService {
     const directResult = PatientExtractionService.extract(textPayload, 'pdf_text');
 
     // Determine if the document is scanned (little or no embedded text)
-    const needsLocalOcr =
-      textPayload.totalMeaningfulChars < 45 ||
-      (directResult.nameStatus === 'not_found' &&
-        directResult.cicStatus === 'not_found' &&
-        textPayload.totalMeaningfulChars < 120);
+    const needsLocalOcr = needsOcr(directResult, textPayload.totalMeaningfulChars);
 
     if (!needsLocalOcr) {
       onProgress({ stepIndex: 2, message: t.locatingCic, percent: 75, method: 'pdf_text' });
@@ -135,23 +132,11 @@ export class DocumentService {
 
       onProgress({ stepIndex: 3, message: t.checkingEntity, percent: 94, method: 'local_ocr' });
       const ocrResult = PatientExtractionService.extract(ocrPayload, 'local_ocr');
-      return ocrResult;
+      return reconcileExtractions(directResult, ocrResult);
     } catch {
-      // Never invent data if OCR fails; return empty fields for manual entry
       return {
-        nombreApellidos: '',
-        cic: '',
-        entidadDerivacion: '',
-        isBihotzEntity: false,
-        nameStatus: 'not_found',
-        cicStatus: 'not_found',
-        entityStatus: 'not_found',
-        method: 'manual',
-        pageCount: textPayload.pageCount,
-        highlights: [],
-        warnings: [
-          'No ha sido posible completar el reconocimiento automático del documento escaneado. Introduce el nombre y el CIC manualmente consultando el visor.',
-        ],
+        ...directResult,
+        warnings: [...directResult.warnings, 'No se ha podido completar el reconocimiento local. Comprueba los datos en el visor o solicita otra copia legible.'],
       };
     }
   }

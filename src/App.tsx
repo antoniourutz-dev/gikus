@@ -189,6 +189,7 @@ export default function App() {
 
     try {
       const docPayload = await payloadPromise;
+      if (demoFlag && !docPayload.isSyntheticDemo) { setDossier(null); setErrorMessage("Desactiva el modo demostración para importar archivos propios."); return; }
       if (activeOperationTokenRef.current !== opToken) return;
 
       const extraction = await DocumentService.analyzeDocument(
@@ -260,6 +261,11 @@ export default function App() {
     confirmReuseExistingFolder?: boolean;
   }) => {
     if (!dossier || !dossier.originalDocument) return;
+    if (!ValidationService.validatePatientFields(params.nombreApellidos, params.cic, Boolean(dossier.extraction?.isBihotzEntity), params.nonBihotzOverrideConfirmed).valid) return;
+    if (!dossier.isDemoMode && !FileSystemService.getAuthorizationState().patientsRoot) {
+      setErrorMessage('Autoriza la carpeta de pacientes en Configuración antes de continuar.');
+      return;
+    }
     if (!WorkflowService.canTransition(dossier.state, 'PREPARING_FOLDER')) return;
 
     setErrorMessage(null);
@@ -399,11 +405,11 @@ export default function App() {
       const next: ActiveDossier = {
         ...dossier,
         updatedAt: nowIso,
-        signedAt: verification.matchesCurrentPatient ? nowIso : undefined,
+        signedAt: verification.matchesCurrentPatient && verification.signatureCandidate ? nowIso : undefined,
         signedDocument: signedPayload,
         signedVerification: verification,
-        signatureStatus: verification.matchesCurrentPatient ? 'received' : 'issue',
-        incidents: verification.matchesCurrentPatient
+        signatureStatus: verification.matchesCurrentPatient && verification.signatureCandidate ? 'received' : 'issue',
+        incidents: verification.matchesCurrentPatient && verification.signatureCandidate
           ? dossier.incidents
           : [
               ...dossier.incidents,
@@ -500,10 +506,13 @@ export default function App() {
   };
 
   // STEP 3 -> STEP 4: Transition to archiving & run verified copies
-  const handleProceedToArchive = () => {
-    if (!dossier || !dossier.signedVerification?.matchesCurrentPatient) return;
+  const handleProceedToArchive = (confirmed: boolean) => {
+    if (!dossier || !dossier.signedVerification || !confirmed) return;
+    const verifiedDossier = { ...dossier, signedVerification: { ...dossier.signedVerification, confirmedByOperator: !dossier.isDemoMode && confirmed } };
+    if (!ValidationService.canArchive(verifiedDossier)) return;
     if (!WorkflowService.canTransition(dossier.state, 'ARCHIVING')) return;
 
+    const archiveStartedAt = new Date().toISOString();
     const freshArchiveState = ArchiveService.createInitialArchiveState(
       config,
       dossier.patientFolderName,
@@ -511,13 +520,14 @@ export default function App() {
       {
         receivedAt: dossier.receivedAt,
         signedAt: dossier.signedAt,
-        archivedAt: new Date().toISOString(),
+        archivedAt: archiveStartedAt,
       },
       dossier.isDemoMode
     );
 
     const next: ActiveDossier = {
-      ...dossier,
+      ...verifiedDossier,
+      archiveStartedAt,
       state: 'ARCHIVING',
       updatedAt: new Date().toISOString(),
       archiveResults: freshArchiveState,
@@ -526,7 +536,12 @@ export default function App() {
   };
 
   const handleRunArchiving = async () => {
-    if (!dossier || !dossier.signedDocument) return;
+    if (!dossier || !dossier.signedDocument || isArchivingNow) return;
+    if (!ValidationService.canArchive(dossier)) {
+      setErrorMessage('Revisa de nuevo el PDF firmado antes de archivar.');
+      persistDossierState({ ...dossier, state: 'SIGNATURE_MANAGEMENT', signedVerification: undefined });
+      return;
+    }
     setIsArchivingNow(true);
     setErrorMessage(null);
 
@@ -544,7 +559,7 @@ export default function App() {
               [key]: updatedDest,
             },
           };
-          setDossier(workingDossier);
+          persistDossierState(workingDossier);
         }
       );
 
@@ -566,6 +581,8 @@ export default function App() {
       };
 
       persistDossierState(finalDossier);
+    } catch {
+      setErrorMessage("No se pudo completar el archivado. Comprueba los destinos y reintenta.");
     } finally {
       setIsArchivingNow(false);
     }

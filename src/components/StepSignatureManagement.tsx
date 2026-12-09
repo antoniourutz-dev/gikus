@@ -35,7 +35,7 @@ interface StepSignatureManagementProps {
   onUploadSignedFile: (file: File) => void;
   onLoadDemoSignedPdf: (matching: boolean) => void;
   onOpenPatientFolder: () => void;
-  onProceedToArchive: () => void;
+  onProceedToArchive: (confirmed: boolean) => void;
   onSaveAndPause: () => void;
   onAbandonDossier: () => void;
   t: Translations;
@@ -58,6 +58,7 @@ export function StepSignatureManagement({
   const signedInputRef = useRef<HTMLInputElement | null>(null);
   const [isDragging, setIsDragging] = useState(false);
   const [showCompare, setShowCompare] = useState(false);
+  const [confirmedHash, setConfirmedHash] = useState<string | null>(null);
   const [detectedDownloads, setDetectedDownloads] = useState<
     Array<{ name: string; lastModified: number; file: File }>
   >([]);
@@ -73,6 +74,7 @@ export function StepSignatureManagement({
     if (!file.name.toLowerCase().endsWith('.pdf') && file.type !== 'application/pdf') {
       return;
     }
+    setConfirmedHash(null);
     onUploadSignedFile(file);
   };
 
@@ -111,7 +113,8 @@ export function StepSignatureManagement({
   const canArchive =
     Boolean(dossier.signedDocument) &&
     Boolean(verification?.received) &&
-    Boolean(verification?.matchesCurrentPatient);
+    Boolean(verification?.matchesCurrentPatient) && Boolean(verification?.signatureCandidate) && !isVerifyingSigned &&
+    (dossier.isDemoMode || confirmedHash === dossier.signedDocument?.sha256);
 
   return (
     <div className="max-w-[1200px] mx-auto px-8 py-8 space-y-6">
@@ -496,7 +499,7 @@ export function StepSignatureManagement({
             </div>
 
             {/* Discrepancy Halt Alert */}
-            {!verification.matchesCurrentPatient && (
+            {(!verification.matchesCurrentPatient || !verification.signatureCandidate) && (
               <div
                 role="alert"
                 className="p-4 rounded-lg bg-[#FEF2F2] border border-[#EF4444] flex items-start gap-3 text-[#991B1B]"
@@ -504,7 +507,7 @@ export function StepSignatureManagement({
                 <AlertTriangle className="w-5 h-5 shrink-0 mt-0.5 text-[#DC2626]" />
                 <div className="space-y-1">
                   <p className="text-[15px] font-semibold">
-                    Archivado detenido por discrepancia de paciente
+                    Archivado detenido: documento no verificado
                   </p>
                   {verification.discrepancies.map((d) => (
                     <p key={d} className="text-[14px]">
@@ -536,6 +539,13 @@ export function StepSignatureManagement({
               </div>
             )}
 
+            {!dossier.isDemoMode && verification.matchesCurrentPatient && verification.signatureCandidate && (
+              <label className="flex items-start gap-3 p-4 border rounded-lg">
+                <input type="checkbox" className="mt-1" checked={confirmedHash === dossier.signedDocument.sha256}
+                  onChange={e => setConfirmedHash(e.target.checked ? dossier.signedDocument!.sha256 : null)} />
+                <span>He comprobado que es el volante de este expediente y que la firma es válida en la plataforma o el validador corporativo.</span>
+              </label>
+            )}
             {/* Primary CTA to Archive */}
             <div className="pt-2 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
               <p className="text-[13px] text-[#5B6E75]">
@@ -547,7 +557,7 @@ export function StepSignatureManagement({
 
               <button
                 type="button"
-                onClick={onProceedToArchive}
+                onClick={() => onProceedToArchive(dossier.isDemoMode || confirmedHash === dossier.signedDocument?.sha256)}
                 disabled={!canArchive}
                 className="h-13 px-8 rounded-lg bg-[#0F5E63] hover:bg-[#0B4A4E] text-white text-[16px] font-semibold inline-flex items-center justify-center gap-2 transition-colors disabled:opacity-45 whitespace-nowrap shrink-0"
               >

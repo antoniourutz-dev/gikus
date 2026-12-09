@@ -6,6 +6,7 @@ import type {
 } from '../types/bihotz';
 import { FileSystemService } from './FileSystemService';
 import { NamingService } from './NamingService';
+import { ValidationService } from './ValidationService';
 
 export class ArchiveService {
   static createInitialArchiveState(
@@ -18,9 +19,9 @@ export class ArchiveService {
     const dailyFolderName = NamingService.buildDailyFolderName(config, dates);
     const auth = FileSystemService.getAuthorizationState();
 
-    const patientAdapter = !isDemoMode && auth.patientsRoot ? 'file_system_api' : 'demo_sandbox';
-    const dailyAdapter = !isDemoMode && auth.dailyRegister ? 'file_system_api' : 'demo_sandbox';
-    const generalAdapter = !isDemoMode && auth.generalArchive ? 'file_system_api' : 'demo_sandbox';
+    const patientAdapter = !isDemoMode ? 'file_system_api' : 'demo_sandbox';
+    const dailyAdapter = !isDemoMode ? 'file_system_api' : 'demo_sandbox';
+    const generalAdapter = !isDemoMode ? 'file_system_api' : 'demo_sandbox';
 
     return {
       patient_folder: {
@@ -71,14 +72,14 @@ export class ArchiveService {
     results: Record<DestinationKey, ArchiveDestinationResult>;
     allVerified: boolean;
   }> {
-    if (!dossier.signedDocument) {
+    if (!ValidationService.canArchive(dossier) || !dossier.signedDocument) {
       throw new Error('No se ha cargado el documento firmado.');
     }
 
     const dailyFolderName = NamingService.buildDailyFolderName(config, {
       receivedAt: dossier.receivedAt,
       signedAt: dossier.signedAt,
-      archivedAt: new Date().toISOString(),
+      archivedAt: dossier.archiveStartedAt ?? dossier.updatedAt,
     });
 
     const results: Record<DestinationKey, ArchiveDestinationResult> = {
@@ -111,9 +112,7 @@ export class ArchiveService {
 
     for (const step of plan) {
       const current = results[step.key];
-      if (current.status === 'verified' && current.integrityVerified) {
-        continue; // Preserve successful copies intact!
-      }
+      // Re-read existing copies on retry/recovery; writeAndVerifyPdf is idempotent.
 
       const copyingState: ArchiveDestinationResult = {
         ...current,
@@ -156,13 +155,9 @@ export class ArchiveService {
       onDestinationUpdate(step.key, finalDest);
     }
 
-    const allVerified =
-      results.patient_folder.status === 'verified' &&
-      results.patient_folder.integrityVerified &&
-      results.daily_folder.status === 'verified' &&
-      results.daily_folder.integrityVerified &&
-      results.general_archive.status === 'verified' &&
-      results.general_archive.integrityVerified;
+    const expectedAdapter = dossier.isDemoMode ? 'demo_sandbox' : 'file_system_api';
+    const allVerified = Object.values(results).every(r => r.status === 'verified' &&
+      r.integrityVerified && r.sha256 === dossier.signedDocument!.sha256 && r.storageAdapter === expectedAdapter);
 
     return { results, allVerified };
   }

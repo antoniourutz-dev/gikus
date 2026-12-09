@@ -80,30 +80,17 @@ export class PatientExtractionService {
     text: string,
     pages: ExtractedPageContent[]
   ): { value: string; status: FieldRecognitionStatus; box?: NormalizedBox } {
-    // Primary anchor: between "Nombre y apellidos" (or Basque equivalent) and "CIC" / "TIS" / "Fecha"
-    const anchorPatterns = [
-      /(?:Nombre\s+y\s+apellidos|Nombre\s+y\s+apellido|Izen[\s-]+abizenak|Paciente)\s*[:\-–]?\s*([\s\S]{2,95}?)(?=\bCIC\b|\bC\.I\.C\.?\b|\bTIS\b|\bFecha\b|\bN\.?A\.?S\.?S\.?\b|\n\s*(?:CIC|TIS|Fecha))/i,
-      /(?:Nombre\s+y\s+apellidos|Izen[\s-]+abizenak)\s*[:\-–]?\s*([^\n]{3,85})/i,
-    ];
-
-    for (const pattern of anchorPatterns) {
-      const match = text.match(pattern);
-      if (match?.[1]) {
-        const cleaned = this.cleanPatientName(match[1]);
-        if (cleaned) {
-          const box = this.findHighlightBox(pages, cleaned, 'name');
-          const wordCount = cleaned.split(/\s+/).filter(Boolean).length;
-          const looksIncomplete = wordCount < 2 || cleaned.length < 5 || /[0-9?]/.test(cleaned);
-          return {
-            value: cleaned,
-            status: looksIncomplete ? 'review_needed' : 'identified',
-            box,
-          };
-        }
-      }
+    const candidates = new Set<string>();
+    for (const m of text.matchAll(/(?:Nombre[ \t]+y[ \t]+apellidos?|Izen[ \t-]+abizenak)[ \t]*:?[ \t]*([^\n]*)/gi)) {
+      const raw = m[1].split(/\b(?:CIC|C\.I\.C\.?|TIS|Fecha|N\.?A\.?S\.?S\.?|Tel[eé]fono)\b/i)[0].trim();
+      if (!raw || /[0-9?]/.test(raw)) continue;
+      const value = this.cleanPatientName(raw);
+      if (value) candidates.add(value);
     }
-
-    return { value: '', status: 'not_found' };
+    if (candidates.size !== 1) return { value: '', status: candidates.size ? 'review_needed' : 'not_found' };
+    const value = [...candidates][0];
+    return { value, status: value.split(/\s+/).length < 2 ? 'review_needed' : 'identified',
+      box: this.findHighlightBox(pages, value, 'name') };
   }
 
   private static cleanPatientName(raw: string): string {
@@ -134,106 +121,39 @@ export class PatientExtractionService {
     text: string,
     pages: ExtractedPageContent[]
   ): { value: string; status: FieldRecognitionStatus; box?: NormalizedBox } {
-    // Strictly anchor between CIC and TIS (or end of line) so TIS is NEVER mistaken for CIC
-    const boundedPatterns = [
-      /\bC\.?\s*I\.?\s*C\.?\s*[:\-–]?\s*([0-9OoIl\s\-]{4,22}?)(?=\s*(?:\bT\.?\s*I\.?\s*S\.?\b|\bFecha\b|\bN\.?A\.?S\.?S\.?\b|\bTel[eé]fono\b|\n|$))/i,
-      /\bCIC\b[^\n\r0-9]{0,12}([0-9][0-9\s]{3,16})/i,
-    ];
-
-    for (const pattern of boundedPatterns) {
-      const match = text.match(pattern);
-      if (match?.[1]) {
-        const candidateRaw = match[1].trim();
-        // Do not accidentally swallow a TIS label or unreadable text
-        if (/ilegible|borroso|sin\s*leer/i.test(candidateRaw)) {
-          return { value: '', status: 'not_found' };
-        }
-
-        // Carefully normalize common OCR digit confusions ONLY inside numeric CIC token
-        const digitsOnly = candidateRaw
-          .replace(/[Oo]/g, '0')
-          .replace(/[Il]/g, '1')
-          .replace(/[^0-9]/g, '');
-
-        if (digitsOnly.length >= 4 && digitsOnly.length <= 15) {
-          // Verify this exact number isn't exclusively following TIS
-          const box = this.findHighlightBox(pages, candidateRaw, 'cic', digitsOnly);
-          const hadAmbiguousChars = /[OoIl]/.test(candidateRaw);
-          const unusualLength = digitsOnly.length < 6 || digitsOnly.length > 12;
-
-          return {
-            value: digitsOnly, // Strictly string — preserves leading zeros like "000123456"
-            status: hadAmbiguousChars || unusualLength ? 'review_needed' : 'identified',
-            box,
-          };
-        }
-      }
+    // A CIC candidate must be bounded by its own label and the next field/end of line.
+    // Never skip arbitrary words (in particular TIS) to reach a number.
+    const labels = /\bC\.?[ \t]*I\.?[ \t]*C\b\.?[ \t]*[:\-–]?[ \t]*/gi;
+    const candidates = new Map<string, { raw: string; ambiguous: boolean }>();
+    for (const match of text.matchAll(labels)) {
+      const after = text.slice(match.index! + match[0].length);
+      // Permit a value on the immediately following line, but not another field.
+      const line = after.replace(/^\n[ \t]*/, '').split('\n')[0];
+      const field = line.split(/\b(?:T\.?[ \t]*I\.?[ \t]*S\.?|Fecha|N\.?A\.?S\.?S\.?|Tel[eé]fono|CIC)\b/i)[0].trim();
+      if (!/^[0-9OoIl][0-9OoIl \t-]{2,21}[0-9OoIl]$/.test(field)) continue;
+      const digits = field.replace(/[Oo]/g, '0').replace(/[Il]/g, '1').replace(/[^0-9]/g, '');
+      if (digits.length < 4 || digits.length > 15) continue;
+      const ambiguous = /[OoIl]/.test(field) || digits.length < 6 || digits.length > 12;
+      candidates.set(digits, { raw: field, ambiguous: ambiguous || Boolean(candidates.get(digits)?.ambiguous) });
     }
-
-    return { value: '', status: 'not_found' };
+    if (candidates.size !== 1) return { value: '', status: candidates.size > 1 ? 'review_needed' : 'not_found' };
+    const [value, candidate] = [...candidates.entries()][0];
+    return { value, status: candidate.ambiguous ? 'review_needed' : 'identified',
+      box: this.findHighlightBox(pages, candidate.raw, 'cic', value) };
   }
 
   private static extractDerivationEntity(
     text: string,
     pages: ExtractedPageContent[]
-  ): {
-    value: string;
-    isBihotz: boolean;
-    status: FieldRecognitionStatus;
-    box?: NormalizedBox;
-  } {
-    // 1. Check explicitly for BIHOTZ mention
-    const bihotzFullMatch = text.match(
-      /(Bihotz[\s.,\-–]*(?:Centro\s+Diagn[oó]stico\s+y\s+Rehabilitaci[oó]n\s+Card[ií]aca)?)/i
-    );
-    if (bihotzFullMatch?.[1]) {
-      const value = bihotzFullMatch[1].replace(/\s+/g, ' ').trim();
-      const box = this.findHighlightBox(pages, 'Bihotz', 'entity');
-      return {
-        value:
-          value.length > 10
-            ? value
-            : 'Bihotz. Centro Diagnóstico y Rehabilitación Cardiaca',
-        isBihotz: true,
-        status: 'identified',
-        box,
-      };
-    }
-
-    // 2. Check for "Centro Diagnóstico y Rehabilitación Cardiaca" even if "Bihotz" got OCR-corrupted
-    const rehabMatch = text.match(
-      /(Centro\s+Diagn[oó]stico\s+y\s+Rehabilitaci[oó]n\s+Card[ií]aca)/i
-    );
-    if (rehabMatch?.[1]) {
-      const box = this.findHighlightBox(pages, 'Rehabilitación', 'entity');
-      return {
-        value: `Bihotz. ${rehabMatch[1].trim()}`,
-        isBihotz: true,
-        status: 'review_needed',
-        box,
-      };
-    }
-
-    // 3. Look after "Entidad de derivación" to display what other entity was detected
-    const entitySectionMatch = text.match(
-      /(?:Entidad\s+de\s+derivaci[oó]n|Deribazio[\s-]+erakundea)\s*[:\-–]?\s*\n?\s*([^\n]{3,110})/i
-    );
-    if (entitySectionMatch?.[1]) {
-      const detected = entitySectionMatch[1].replace(/\s+/g, ' ').trim();
-      const box = this.findHighlightBox(pages, detected, 'entity');
-      return {
-        value: detected,
-        isBihotz: /bihotz/i.test(detected),
-        status: 'review_needed',
-        box,
-      };
-    }
-
-    return {
-      value: '',
-      isBihotz: false,
-      status: 'not_found',
-    };
+  ): { value: string; isBihotz: boolean; status: FieldRecognitionStatus; box?: NormalizedBox } {
+    // Only the explicit referral field is authoritative, never notes or the footer.
+    const matches = [...text.matchAll(/(?:Entidad[ \t]+de[ \t]+derivaci[oó]n|Deribazio[\s-]+erakundea)[ \t]*:?[ \t]*(?:\n[ \t]*)?([^\n]{1,160})/gi)];
+    const values = [...new Set(matches.map(m => m[1].trim().replace(/^[-–•]\s*/, '')))];
+    if (values.length !== 1) return { value: '', isBihotz: false, status: values.length ? 'review_needed' : 'not_found' };
+    const value = values[0];
+    const isBihotz = /^Bihotz(?:[\s.,–-]|$)/i.test(value) && !/\b(?:no|excepto|distint[oa])\b/i.test(value);
+    return { value, isBihotz, status: isBihotz ? 'identified' : 'review_needed',
+      box: this.findHighlightBox(pages, value, 'entity') };
   }
 
   /**

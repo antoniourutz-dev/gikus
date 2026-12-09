@@ -99,7 +99,7 @@ export class ConfigurationService {
     });
 
     // 2. Folder destinations
-    const fsApiSupported = typeof window !== 'undefined' && 'showDirectoryPicker' in window;
+    const fsApiSupported = typeof window !== 'undefined' && ('showDirectoryPicker' in window || 'gikusDesktop' in window);
     const allThreeAuthorized =
       authorizations.patientsRoot &&
       authorizations.dailyRegister &&

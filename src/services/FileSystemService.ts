@@ -4,6 +4,7 @@ import type {
   FolderConflictInfo,
 } from '../types/bihotz';
 import { computeSha256 } from './IntegrityService';
+import { desktopBridge, desktopDirectory } from './DesktopStorage';
 import { ValidationService } from './ValidationService';
 
 export type AuthorizedFolderKey = keyof FolderAuthorizationState;
@@ -90,7 +91,7 @@ class FileSystemServiceImpl {
   }
 
   isFileSystemApiSupported(): boolean {
-    return typeof window !== 'undefined' && typeof (window as WindowWithFsApi).showDirectoryPicker === 'function';
+    return Boolean(desktopBridge()) || (typeof window !== 'undefined' && typeof (window as WindowWithFsApi).showDirectoryPicker === 'function');
   }
 
   getAuthorizationState(): FolderAuthorizationState {
@@ -108,6 +109,17 @@ class FileSystemServiceImpl {
   }
 
   async authorizeDirectory(key: AuthorizedFolderKey): Promise<{ ok: boolean; folderName?: string; error?: string }> {
+    const bridge = desktopBridge();
+    if (bridge) {
+      try {
+        const path = await bridge.authorize(key);
+        if (!path) return { ok: false };
+        this.realHandles[key] = desktopDirectory(key, path);
+        return { ok: true, folderName: path };
+      } catch {
+        return { ok: false, error: 'No se pudo autorizar la carpeta. Comprueba los permisos y elige destinos distintos.' };
+      }
+    }
     const win = window as WindowWithFsApi;
     if (!win.showDirectoryPicker) {
       return {
@@ -139,6 +151,7 @@ class FileSystemServiceImpl {
 
   revokeDirectory(key: AuthorizedFolderKey): void {
     delete this.realHandles[key];
+    void desktopBridge()?.revoke(key);
   }
 
   // Demo failure simulation controls
@@ -240,7 +253,7 @@ class FileSystemServiceImpl {
       destinationTag,
     } = params;
 
-    const basePath = config.folders[rootKey];
+    const basePath = desktopBridge() && !isDemoMode ? (this.realHandles[rootKey]?.name ?? config.folders[rootKey]) : config.folders[rootKey];
     const fullDisplayPath = subFolderName ? `${basePath}\\${subFolderName}` : basePath;
 
     // Demo simulated failure hook (so user can verify partial preservation + single retry)
@@ -259,6 +272,8 @@ class FileSystemServiceImpl {
 
     if (useRealFs && this.realHandles[rootKey]) {
       try {
+        const bridge = desktopBridge();
+        if (bridge) return { ...(await bridge.write(rootKey, subFolderName, fileName, bytes, expectedSha256)), storageAdapter: 'file_system_api', fullVirtualPath: fullDisplayPath };
         let targetDir = this.realHandles[rootKey]!;
         if (subFolderName) {
           targetDir = await targetDir.getDirectoryHandle(subFolderName, { create: true });

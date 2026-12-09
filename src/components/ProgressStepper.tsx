@@ -43,9 +43,9 @@ export function ProgressStepper({
         </div>
       )}
 
-      <div className="max-w-[1480px] mx-auto px-8 py-4">
-        <div className="flex items-center justify-between gap-6">
-          <ol className="flex-1 grid grid-cols-4 gap-4" aria-label="Progreso de la tramitación">
+      <div className="max-w-[1480px] mx-auto px-4 sm:px-8 py-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <ol className="flex-1 grid grid-cols-2 sm:grid-cols-4 gap-3" aria-label="Progreso de la tramitación">
             {steps.map((step) => {
               const done = isCompleted || step.stage < currentStage;
               const active = !isCompleted && step.stage === currentStage;
@@ -69,7 +69,7 @@ export function ProgressStepper({
                   </div>
                   <div className="min-w-0 flex-1">
                     <p
-                      className={`text-[14px] truncate ${
+                      className={`text-[14px] ${
                         done
                           ? 'font-medium text-[#15803D]'
                           : active

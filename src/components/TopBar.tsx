@@ -27,7 +27,7 @@ export function TopBar({
 
   return (
     <header className="sticky top-0 z-30 bg-white border-b border-[#DCE4E7]">
-      <div className="max-w-[1480px] mx-auto px-8 h-16 flex items-center justify-between gap-8">
+      <div className="max-w-[1480px] mx-auto px-4 sm:px-8 min-h-16 flex flex-wrap items-center justify-between gap-3">
         {/* Zone 1: Single-line Brand Wordmark */}
         <button
           type="button"
@@ -54,12 +54,12 @@ export function TopBar({
             />
           </svg>
           <span className="text-[20px] font-bold tracking-tight text-[#0F5E63] whitespace-nowrap shrink-0">
-            BIHOTZ
+            GIKUS
           </span>
         </button>
 
         {/* Zone 2: Exactly 3 clean single-line text links */}
-        <nav className="flex items-center gap-8" aria-label="Navegación principal">
+        <nav className="flex items-center gap-4 sm:gap-8" aria-label="Navegación principal">
           {navItems.map((item) => {
             const isActive = activeSection === item.id;
             return (
@@ -87,7 +87,7 @@ export function TopBar({
         </nav>
 
         {/* Zone 3: Single clear primary/mode button */}
-        <div className="flex items-center shrink-0">
+        {activeSection === 'settings' && <div className="flex items-center shrink-0">
           <button
             type="button"
             onClick={onToggleDemoMode}
@@ -106,7 +106,7 @@ export function TopBar({
             <FlaskConical className="w-4 h-4 shrink-0" />
             <span>{isDemoMode ? t.nav.exitDemoMode : t.nav.demoMode}</span>
           </button>
-        </div>
+        </div>}
       </div>
     </header>
   );

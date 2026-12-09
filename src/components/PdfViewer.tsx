@@ -296,8 +296,8 @@ export function PdfViewer({
       {/* Canvas Viewport */}
       <div
         ref={containerRef}
-        className={`flex-1 overflow-auto bg-[#E9EFF2] p-5 flex justify-center items-start ${
-          compact ? 'min-h-[420px] max-h-[560px]' : 'min-h-[560px] max-h-[720px]'
+        className={`flex-1 overflow-auto bg-[#E9EFF2] p-5 flex justify-start sm:justify-center items-start ${
+          compact ? 'min-h-[360px] max-h-[520px]' : 'min-h-[560px] max-h-[720px]'
         }`}
       >
         {error ? (
@@ -314,7 +314,7 @@ export function PdfViewer({
           </div>
         ) : (
           <div
-            className="relative bg-white shadow-sm border border-[#CBD5DA]"
+            className="relative bg-white shadow-sm shrink-0 border border-[#CBD5DA]"
             style={{
               width: renderedSize.width ? `${renderedSize.width}px` : '560px',
               minHeight: renderedSize.height ? `${renderedSize.height}px` : '680px',

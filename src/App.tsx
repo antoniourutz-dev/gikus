@@ -37,7 +37,7 @@ import {
 export default function App() {
   const [config, setConfig] = useState<AppConfiguration>(() => ConfigurationService.load());
   const [activeSection, setActiveSection] = useState<AppSection>('workflow');
-  const [isDemoMode, setIsDemoMode] = useState<boolean>(true);
+  const [isDemoMode, setIsDemoMode] = useState<boolean>(false);
   const [dossier, setDossier] = useState<ActiveDossier | null>(null);
   const [history, setHistory] = useState<HistoryEntry[]>(() => AuditService.loadHistory());
 
@@ -50,18 +50,15 @@ export default function App() {
   const [pendingCancelConfirm, setPendingCancelConfirm] = useState(false);
   const [pausedNotice, setPausedNotice] = useState<string | null>(null);
   const [folderModalData, setFolderModalData] = useState<FolderExplorerData | null>(null);
-  const [todayFolderStatus, setTodayFolderStatus] = useState<{
-    folderName: string;
-    fullPath: string;
-    alreadyExisted: boolean;
-    storageAdapter: 'file_system_api' | 'demo_sandbox';
-  } | null>(null);
-
   // Used to cleanly discard in-flight analysis if the user abandons during Step 1
   const activeOperationTokenRef = useRef(0);
+  const autoArchiveRef = useRef<string | null>(null);
+  const archiveLock = useRef(false);
 
   const t = getTranslations(config.preferences.language);
   const hasActiveDossier = WorkflowService.hasUnresolvedDossier(dossier);
+  const auth = FileSystemService.getAuthorizationState();
+  const needsSetup = !auth.patientsRoot || !auth.dailyRegister || !auth.generalArchive;
 
   useEffect(() => {
     const root = document.documentElement;
@@ -74,7 +71,7 @@ export default function App() {
     let mounted = true;
     const recover = async () => {
       const latest = await AuditService.loadLatestPendingDossier();
-      if (mounted && latest && WorkflowService.hasUnresolvedDossier(latest)) {
+      if (mounted && activeOperationTokenRef.current === 0 && latest && WorkflowService.hasUnresolvedDossier(latest)) {
         setDossier(latest);
         setIsDemoMode(latest.isDemoMode);
       }
@@ -102,7 +99,7 @@ export default function App() {
     setIsDemoMode((prev) => !prev);
     setErrorMessage(null);
     setPausedNotice(null);
-    setTodayFolderStatus(null);
+    setActiveSection('workflow');
   };
 
   // Shared Folder Explorer Opener (works for Patient folder, Daily BIHOTZ DD-MM-AAAA folder, and General archive)
@@ -124,38 +121,6 @@ export default function App() {
       fullPath: params.fullPath,
       storageAdapter: listing.storageAdapter,
       files: listing.files,
-    });
-  };
-
-  // Create today's BIHOTZ DD-MM-AAAA folder
-  const handleCreateTodayFolder = async () => {
-    setErrorMessage(null);
-    const todayName = NamingService.buildTodayBihotzFolderName();
-    const res = await FileSystemService.createTodayBihotzFolder(config, isDemoMode, todayName);
-    if (!res.success) {
-      setErrorMessage(res.errorMessage ?? 'No se pudo crear la carpeta del día en curso.');
-      return;
-    }
-    setTodayFolderStatus({
-      folderName: res.folderName,
-      fullPath: res.fullPath,
-      alreadyExisted: res.alreadyExisted,
-      storageAdapter: res.storageAdapter,
-    });
-  };
-
-  const handleOpenTodayFolder = () => {
-    const folderName =
-      todayFolderStatus?.folderName ?? NamingService.buildTodayBihotzFolderName();
-    const fullPath =
-      todayFolderStatus?.fullPath ?? `${config.folders.dailyRegister}\\${folderName}`;
-
-    void openFolderExplorer({
-      rootKey: 'dailyRegister',
-      subFolderName: folderName,
-      title: 'Carpeta diaria',
-      fullPath,
-      demoFlag: isDemoMode,
     });
   };
 
@@ -260,7 +225,7 @@ export default function App() {
     nonBihotzOverrideConfirmed: boolean;
     confirmReuseExistingFolder?: boolean;
   }) => {
-    if (!dossier || !dossier.originalDocument) return;
+    if (!dossier || !dossier.originalDocument || isPreparingFolder) return;
     if (!ValidationService.validatePatientFields(params.nombreApellidos, params.cic, Boolean(dossier.extraction?.isBihotzEntity), params.nonBihotzOverrideConfirmed).valid) return;
     if (!dossier.isDemoMode && !FileSystemService.getAuthorizationState().patientsRoot) {
       setErrorMessage('Autoriza la carpeta de pacientes en Configuración antes de continuar.');
@@ -356,10 +321,8 @@ export default function App() {
 
       setFolderConflict(null);
       persistDossierState(nextDossier);
-    } catch {
-      setErrorMessage(
-        'Ha ocurrido un problema al preparar la carpeta del paciente. El documento original sigue intacto.'
-      );
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message + " Revisa las carpetas en Configuración antes de reintentar." : "No se pudo preparar la carpeta. Revisa el acceso e inténtalo de nuevo.");
     } finally {
       setIsPreparingFolder(false);
     }
@@ -389,7 +352,7 @@ export default function App() {
       ReturnType<typeof DocumentService.ingestBytes> extends Promise<infer R> ? R : never
     >
   ) => {
-    if (!dossier) return;
+    if (!dossier || isVerifyingSigned) return;
     setErrorMessage(null);
     setIsVerifyingSigned(true);
 
@@ -419,9 +382,8 @@ export default function App() {
       };
       persistDossierState(next);
     } catch {
-      setErrorMessage(
-        'No se ha podido leer el PDF firmado seleccionado. Comprueba que es un archivo PDF válido.'
-      );
+      persistDossierState({ ...dossier, signedDocument: undefined, signedVerification: undefined, signedAt: undefined, signatureStatus: 'issue' });
+      setErrorMessage('No se ha podido leer el PDF firmado seleccionado. Selecciona de nuevo el archivo descargado de la plataforma.');
     } finally {
       setIsVerifyingSigned(false);
     }
@@ -532,16 +494,18 @@ export default function App() {
       updatedAt: new Date().toISOString(),
       archiveResults: freshArchiveState,
     };
+    autoArchiveRef.current = next.id;
     persistDossierState(next);
   };
 
   const handleRunArchiving = async () => {
-    if (!dossier || !dossier.signedDocument || isArchivingNow) return;
+    if (!dossier || !dossier.signedDocument || archiveLock.current) return;
     if (!ValidationService.canArchive(dossier)) {
       setErrorMessage('Revisa de nuevo el PDF firmado antes de archivar.');
       persistDossierState({ ...dossier, state: 'SIGNATURE_MANAGEMENT', signedVerification: undefined });
       return;
     }
+    archiveLock.current = true;
     setIsArchivingNow(true);
     setErrorMessage(null);
 
@@ -584,11 +548,21 @@ export default function App() {
     } catch {
       setErrorMessage("No se pudo completar el archivado. Comprueba los destinos y reintenta.");
     } finally {
+      archiveLock.current = false;
       setIsArchivingNow(false);
     }
   };
 
+  useEffect(() => {
+    if (dossier?.state === 'ARCHIVING' && autoArchiveRef.current === dossier.id) {
+      autoArchiveRef.current = null;
+      void handleRunArchiving();
+    }
+  }, [dossier?.state, dossier?.id]);
+
+  const busy = isPreparingFolder || isVerifyingSigned || isArchivingNow || (dossier?.state === 'ARCHIVING' && autoArchiveRef.current === dossier.id);
   const handleStartNewProcedure = () => {
+    if (busy) return;
     activeOperationTokenRef.current += 1;
     if (dossier) {
       void AuditService.deleteRecoverableDossier(dossier.id);
@@ -603,6 +577,7 @@ export default function App() {
   };
 
   const handleRequestAbandonProcess = () => {
+    if (busy) return;
     // Immediate abandon if still analyzing; otherwise confirm cleanly if enabled
     if (dossier?.state === 'ANALYZING') {
       handleStartNewProcedure();
@@ -649,7 +624,7 @@ export default function App() {
     <div className="min-h-screen flex flex-col bg-[#F7F9FA] text-[#111D21]">
       <TopBar
         activeSection={activeSection}
-        onSelectSection={setActiveSection}
+        onSelectSection={(section) => { if (!busy) setActiveSection(section); }}
         isDemoMode={isDemoMode}
         onToggleDemoMode={handleToggleDemoMode}
         hasActiveDossier={hasActiveDossier}
@@ -663,7 +638,7 @@ export default function App() {
           isCompleted={isCompleted}
           isDemoMode={isDemoMode}
           expedienteNumber={dossier?.expedienteNumber}
-          canAbandon={hasActiveDossier}
+          canAbandon={hasActiveDossier && !busy}
           onAbandon={handleRequestAbandonProcess}
           t={t}
         />
@@ -756,10 +731,8 @@ export default function App() {
                 analysisProgress={analysisProgress}
                 errorMessage={errorMessage}
                 isDemoMode={isDemoMode}
-                config={config}
-                todayFolderStatus={todayFolderStatus}
-                onCreateTodayFolder={() => void handleCreateTodayFolder()}
-                onOpenTodayFolder={handleOpenTodayFolder}
+                needsSetup={needsSetup}
+                onOpenSettings={() => setActiveSection('settings')}
                 onAbandonAnalysis={handleStartNewProcedure}
                 onSelectFile={handleSelectRealFile}
                 onSelectDemoScenario={handleSelectDemoScenario}
@@ -778,6 +751,7 @@ export default function App() {
                   folderConflict={folderConflict}
                   errorMessage={errorMessage}
                   onConfirmAndPrepare={(params) => void handleConfirmAndPrepare(params)}
+                  onOpenSettings={() => setActiveSection('settings')}
                   onDismissConflict={() => setFolderConflict(null)}
                   onCancelDossier={handleRequestAbandonProcess}
                   t={t}
@@ -807,6 +781,8 @@ export default function App() {
                   dossier={dossier}
                   config={config}
                   isArchivingNow={isArchivingNow}
+                  errorMessage={errorMessage}
+                  onOpenSettings={() => setActiveSection('settings')}
                   onRunArchiving={() => void handleRunArchiving()}
                   onOpenDestinationFolder={handleOpenDestinationFolder}
                   onStartNewProcedure={handleStartNewProcedure}

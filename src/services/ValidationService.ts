@@ -4,7 +4,7 @@ import type {
   LanguageCode,
   SignedDocumentVerification,
 } from '../types/bihotz';
-import { DocumentService } from './DocumentService';
+import type { PatientExtractionResult } from '../types/bihotz';
 
 export interface PatientValidationResult {
   valid: boolean;
@@ -53,14 +53,13 @@ export class ValidationService {
   }
 
   /**
-   * Normalizes strings for identity comparison (accents & spacing insensitive).
+   * Normalizes strings for identity comparison (case and spacing insensitive; preserves accents).
    */
   static normalizeNameForComparison(name: string): string {
     return name
       .toUpperCase()
-      .normalize('NFD')
-      .replace(/[\u0300-\u036f]/g, '')
-      .replace(/[^A-Z\s]/g, ' ')
+      .normalize('NFC')
+      .replace(/[^\p{L}\s]/gu, ' ')
       .replace(/\s+/g, ' ')
       .trim();
   }
@@ -69,16 +68,7 @@ export class ValidationService {
     const normA = this.normalizeNameForComparison(a);
     const normB = this.normalizeNameForComparison(b);
     if (!normA || !normB) return false;
-    if (normA === normB) return true;
-
-    // Check token overlap (>= 75% of tokens match) to tolerate minor OCR/middle-name differences
-    const tokensA = normA.split(' ').filter((t) => t.length > 1);
-    const tokensB = normB.split(' ').filter((t) => t.length > 1);
-    if (tokensA.length === 0 || tokensB.length === 0) return false;
-
-    const matches = tokensA.filter((t) => tokensB.includes(t)).length;
-    const ratio = matches / Math.max(tokensA.length, tokensB.length);
-    return ratio >= 0.75;
+    return normA === normB;
   }
 
   /**
@@ -93,7 +83,12 @@ export class ValidationService {
     dossier: ActiveDossier,
     language: LanguageCode
   ): Promise<SignedDocumentVerification> {
+    const { DocumentService } = await import('./DocumentService');
     const extracted = await DocumentService.analyzeDocument(signedDoc, language, () => {});
+    return this.assessSignedDocument(signedDoc, dossier, extracted);
+  }
+
+  static assessSignedDocument(signedDoc: DocumentPayload, dossier: ActiveDossier, extracted: PatientExtractionResult): SignedDocumentVerification {
 
     const expectedCic = dossier.confirmedCic.trim();
     const expectedName = dossier.confirmedNombreApellidos.trim();
@@ -123,38 +118,59 @@ export class ValidationService {
       );
     }
 
-    // Check whether the raw PDF bytes contain a standard PDF /ByteRange or /Sig dictionary marker.
-    // Even if present, browser cannot cryptographically validate corporate X.509 certificate chains,
-    // so electronicSignatureValidated MUST remain false!
-    const hasPdfSigStructure = this.detectRawPdfSignatureDictionary(signedDoc.bytes);
-
-    const matchesCurrentPatient = cicMatches && (!extractedName || nameMatches);
+    if (!extractedName) discrepancies.push('No se ha podido identificar el nombre del paciente en la copia recibida.');
+    const matchesCurrentPatient = cicMatches && nameMatches &&
+      extracted.cicStatus === 'identified' && extracted.nameStatus === 'identified' &&
+      extracted.isBihotzEntity && extracted.entityStatus === 'identified';
+    if (!matchesCurrentPatient && discrepancies.length === 0) discrepancies.push('La identidad o la entidad de derivación no se han podido comprobar sin ambigüedad.');
+    const original = dossier.originalDocument;
+    const different = Boolean(original && original.sha256 !== signedDoc.sha256);
+    // A conservative candidate: only an incremental update preserving the original bytes.
+    // Marker detection is NOT cryptographic validation; a corporate verifier is still required.
+    const demoCandidate = dossier.isDemoMode && Boolean(original?.isSyntheticDemo) && signedDoc.isSyntheticDemo;
+    const signatureCandidate = different && (demoCandidate ||
+      (!dossier.isDemoMode && !signedDoc.isSyntheticDemo && Boolean(original) &&
+        this.detectIncrementalSignature(original!.bytes, signedDoc.bytes)));
+    if (!signatureCandidate) discrepancies.push('El PDF no es una copia firmada admisible del documento original. Selecciona la descarga correcta.');
 
     return {
       received: true,
       matchesCurrentPatient,
+      signatureCandidate,
+      confirmedByOperator: false,
       extractedCic,
       extractedName,
       cicMatches,
       nameMatches,
       electronicSignatureValidated: false, // Never claim validated without real PKI/trust-store verification
-      signatureValidationNote: hasPdfSigStructure
-        ? 'Se detecta estructura de firma en el PDF, pero la validación criptográfica de certificados requiere un validador corporativo autorizado.'
-        : 'La validación técnica de la firma electrónica no se ejecuta en el navegador. Comprueba visualmente que el documento recibido es la copia firmada.',
+      signatureValidationNote: demoCandidate
+        ? 'Firma simulada exclusivamente para demostración.'
+        : signatureCandidate
+          ? 'Se detecta una estructura de firma incremental; no equivale a validación criptográfica. Comprueba el resultado en el validador corporativo.'
+          : 'No se ha identificado una copia firmada compatible del original. No se permite archivar.',
       discrepancies,
       method: extracted.method,
     };
   }
 
-  private static detectRawPdfSignatureDictionary(bytes: Uint8Array): boolean {
-    try {
-      // Inspect trailing & header regions quickly as Latin-1
-      const maxCheck = Math.min(bytes.length, 65536);
-      const tail = bytes.slice(Math.max(0, bytes.length - maxCheck));
-      const text = new TextDecoder('latin1').decode(tail);
-      return text.includes('/Type /Sig') || text.includes('/ByteRange');
-    } catch {
-      return false;
+  static detectIncrementalSignature(original: Uint8Array, candidate: Uint8Array): boolean {
+    if (candidate.length <= original.length || !original.every((byte, i) => candidate[i] === byte)) return false;
+    const appended = new TextDecoder('latin1').decode(candidate.subarray(original.length));
+    // Require a signature dictionary containing a byte range that covers the complete file
+    // except the signature contents. This is only structural detection.
+    if (!/\/Type\s*\/Sig\b/.test(appended) || !/\/Contents\s*<[^>]+>/.test(appended)) return false;
+    for (const match of appended.matchAll(/\/ByteRange\s*\[\s*0\s+(\d+)\s+(\d+)\s+(\d+)\s*\]/g)) {
+      const [first, second, length] = match.slice(1).map(Number);
+      if ([first, second, length].every(Number.isSafeInteger) && first >= original.length && second > first && length > 0 && second + length === candidate.length) return true;
     }
+    return false;
+  }
+
+  static canArchive(dossier: ActiveDossier): boolean {
+    const v = dossier.signedVerification;
+    return Boolean(dossier.originalDocument && dossier.signedDocument &&
+      dossier.originalDocument.sha256 !== dossier.signedDocument.sha256 &&
+      v?.matchesCurrentPatient && v.signatureCandidate &&
+      (dossier.isDemoMode ? dossier.originalDocument.isSyntheticDemo && dossier.signedDocument.isSyntheticDemo : v.confirmedByOperator === true));
   }
 }

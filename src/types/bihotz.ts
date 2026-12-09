@@ -67,6 +67,8 @@ export interface DocumentPayload {
 export interface SignedDocumentVerification {
   received: boolean;
   matchesCurrentPatient: boolean;
+  signatureCandidate?: boolean;
+  confirmedByOperator?: boolean;
   extractedCic: string;
   extractedName: string;
   cicMatches: boolean;
@@ -117,6 +119,7 @@ export interface ActiveDossier {
   receivedAt: string;
   signedAt?: string;
   archivedAt?: string;
+  archiveStartedAt?: string;
   state: WorkflowState;
   isDemoMode: boolean;
 

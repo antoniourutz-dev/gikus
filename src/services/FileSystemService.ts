@@ -3,7 +3,7 @@ import type {
   FolderAuthorizationState,
   FolderConflictInfo,
 } from '../types/bihotz';
-import { DocumentService } from './DocumentService';
+import { computeSha256 } from './IntegrityService';
 import { ValidationService } from './ValidationService';
 
 export type AuthorizedFolderKey = keyof FolderAuthorizationState;
@@ -62,7 +62,7 @@ interface VirtualFileRecord {
  * 1) Uses the browser's real File System Access API when authorized by the user
  *    (prepared to swap cleanly to Electron IPC / Node fs on desktop).
  * 2) Uses an explicitly labeled in-memory Demo Sandbox adapter when in Demo Mode
- *    or when browser directory authorization is unavailable.
+ *    only; real mode always fails closed if authorization is unavailable.
  */
 class FileSystemServiceImpl {
   private realHandles: Partial<Record<AuthorizedFolderKey, FileSystemDirectoryHandleLike>> = {};
@@ -168,6 +168,7 @@ class FileSystemServiceImpl {
 
     const folderNames: string[] = [];
 
+    if (!isDemoMode && !this.realHandles.patientsRoot) throw new Error("Autoriza la carpeta de pacientes.");
     if (!isDemoMode && this.realHandles.patientsRoot) {
       try {
         for await (const [name, handle] of this.realHandles.patientsRoot.entries()) {
@@ -176,7 +177,7 @@ class FileSystemServiceImpl {
           }
         }
       } catch {
-        // Fallback silently to no conflict if permission lapsed
+        throw new Error("No se pudo comprobar la carpeta de pacientes.");
       }
     } else {
       for (const fullKey of this.virtualFolders.keys()) {
@@ -188,7 +189,9 @@ class FileSystemServiceImpl {
 
     // Look for an exact CIC token match (avoiding partial substring matches like 123 inside 000123456)
     const cicRegex = new RegExp(`(^|[^0-9])${cleanCic.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}([^0-9]|$)`);
-    const match = folderNames.find((name) => cicRegex.test(name));
+    const matches = folderNames.filter((name) => cicRegex.test(name));
+    if (matches.length > 1) throw new Error("Hay varias carpetas con el mismo CIC.");
+    const match = matches[0];
 
     if (!match) return null;
 
@@ -251,6 +254,7 @@ class FileSystemServiceImpl {
       };
     }
 
+    if (!isDemoMode && !this.realHandles[rootKey]) return { success: false, storageAdapter: "file_system_api", fullVirtualPath: fullDisplayPath, errorMessage: "Autoriza la carpeta de destino en Configuración." };
     const useRealFs = !isDemoMode && Boolean(this.realHandles[rootKey]);
 
     if (useRealFs && this.realHandles[rootKey]) {
@@ -265,11 +269,17 @@ class FileSystemServiceImpl {
         try {
           await targetDir.getFileHandle(fileName, { create: false });
           exists = true;
-        } catch {
+        } catch (error) {
+          if (!(error instanceof DOMException) || error.name !== 'NotFoundError') throw error;
           exists = false;
         }
 
         if (exists) {
+          const existing = await (await targetDir.getFileHandle(fileName)).getFile();
+          const digest = await computeSha256(new Uint8Array(await existing.arrayBuffer()));
+          if (digest === expectedSha256 && existing.size === bytes.byteLength) return {
+            success: true, verifiedSha256: digest, storageAdapter: 'file_system_api', fullVirtualPath: fullDisplayPath
+          };
           return {
             success: false,
             alreadyExists: true,
@@ -290,7 +300,7 @@ class FileSystemServiceImpl {
         // Read back and verify integrity via SHA-256
         const savedFile = await fileHandle.getFile();
         const savedBuf = new Uint8Array(await savedFile.arrayBuffer());
-        const verifiedSha256 = await DocumentService.computeSha256(savedBuf);
+        const verifiedSha256 = await computeSha256(savedBuf);
 
         if (verifiedSha256 !== expectedSha256 || savedBuf.byteLength !== bytes.byteLength) {
           return {
@@ -327,6 +337,10 @@ class FileSystemServiceImpl {
     const folder = this.virtualFolders.get(folderKey)!;
 
     if (folder.has(fileName)) {
+      const existing = folder.get(fileName)!;
+      if (existing.sha256 === expectedSha256 && existing.bytes.byteLength === bytes.byteLength) return {
+        success: true, verifiedSha256: existing.sha256, storageAdapter: 'demo_sandbox', fullVirtualPath: fullDisplayPath
+      };
       return {
         success: false,
         alreadyExists: true,
@@ -338,7 +352,7 @@ class FileSystemServiceImpl {
 
     const storedCopy = new Uint8Array(bytes.byteLength);
     storedCopy.set(bytes);
-    const verifiedSha256 = await DocumentService.computeSha256(storedCopy);
+    const verifiedSha256 = await computeSha256(storedCopy);
 
     if (verifiedSha256 !== expectedSha256) {
       return {
@@ -387,6 +401,7 @@ class FileSystemServiceImpl {
     const folderName = customFolderName || `BIHOTZ ${dd}-${mm}-${yyyy}`;
     const fullPath = `${config.folders.dailyRegister}\\${folderName}`;
 
+    if (!isDemoMode && !this.realHandles.dailyRegister) return { success: false, alreadyExisted: false, folderName, fullPath, storageAdapter: "file_system_api", errorMessage: "Autoriza la carpeta diaria en Configuración." };
     const useRealFs = !isDemoMode && Boolean(this.realHandles.dailyRegister);
 
     if (useRealFs && this.realHandles.dailyRegister) {
@@ -452,6 +467,7 @@ class FileSystemServiceImpl {
       bytes?: Uint8Array;
     }>;
   }> {
+    if (!isDemoMode && !this.realHandles[rootKey]) return { storageAdapter: "file_system_api", files: [] };
     const useRealFs = !isDemoMode && Boolean(this.realHandles[rootKey]);
 
     if (useRealFs && this.realHandles[rootKey]) {
